@@ -146,7 +146,7 @@ bootstrap_linux() {
         tar -xf "$KERNEL_TARBALL" -C "$ROOT/src"
 
         local extracted
-        extracted="$(tar -tf "$KERNEL_TARBALL" | head -n 1 | cut -d/ -f1)"
+        extracted="$(tar -tf "$KERNEL_TARBALL" | sed -n '1p' | cut -d/ -f1)"
 
         [ -d "$ROOT/src/$extracted" ] || \
             die "Kernel archive extraction failed."
@@ -279,7 +279,7 @@ bootstrap_busybox() {
     tar -xf "$BUSYBOX_TARBALL" -C "$ROOT/src"
 
     local extracted
-    extracted="$(tar -tjf "$BUSYBOX_TARBALL" | head -n 1 | cut -d/ -f1)"
+    extracted="$(tar -tjf "$BUSYBOX_TARBALL" | sed -n '1p' | cut -d/ -f1)"
 
     [ -d "$ROOT/src/$extracted" ] || \
         die "BusyBox archive extraction failed."
