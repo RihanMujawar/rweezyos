@@ -303,7 +303,7 @@ bootstrap_busybox() {
             's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
             .config
 
-        make olddefconfig
+        yes '' | make oldconfig
     )
 
     ok "BusyBox configuration ready"

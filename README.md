@@ -197,6 +197,3 @@ The project includes multiple init script variants:
 
 **Rehan Mujawar** — [rehan.learning@hotmail.com](mailto:rehan.learning@hotmail.com)
 
-## License
-
-This project does not currently include a license file. Please contact the author for usage terms.
