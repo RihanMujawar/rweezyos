@@ -19,3 +19,9 @@ jobs:
         run: |
           rustup target add x86_64-unknown-linux-gnu
           RUSTFLAGS='-C target-feature=+crt-static' cargo build -p rweezy-init --release --target x86_64-unknown-linux-gnu --verbose
+      - name: Check shell scripts
+        run: |
+          bash -n build.sh run.sh
+          if compgen -G 'scripts/*.sh' > /dev/null; then
+            bash -n scripts/*.sh
+          fi

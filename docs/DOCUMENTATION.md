@@ -11,12 +11,13 @@
 7. [Root Filesystem](#root-filesystem)
 8. [Boot Process (Detailed)](#boot-process-detailed)
 9. [Networking](#networking)
-10. [Disk Image](#disk-image)
-11. [Custom Kernel Module](#custom-kernel-module)
-12. [Configuration Reference](#configuration-reference)
-13. [QEMU Usage](#qemu-usage)
-14. [Troubleshooting](#troubleshooting)
-15. [Development Guide](#development-guide)
+10. [Desktop Session](#desktop-session)
+11. [Disk Image](#disk-image)
+12. [Custom Kernel Interface](#custom-kernel-interface)
+13. [Configuration Reference](#configuration-reference)
+14. [QEMU Usage](#qemu-usage)
+15. [Troubleshooting](#troubleshooting)
+16. [Development Guide](#development-guide)
 
 ---
 
@@ -25,7 +26,7 @@
 Rweezy OS is an independent, minimal Linux distribution built entirely from source. It is designed as an educational and hobbyist project that demonstrates how a complete Linux operating system is assembled from its core components:
 
 - A custom-compiled **Linux kernel** (7.2.0) with Rweezy-specific modifications
-- **BusyBox** (1.39.0) providing the entire userspace (shell, coreutils, init, networking tools)
+- **BusyBox** (1.38.0) providing the entire userspace (shell, coreutils, init, networking tools)
 - A hand-crafted **two-stage boot process** using initramfs and `switch_root`
 - A custom **kernel identity interface** at `/proc/rweezy`
 
@@ -44,13 +45,13 @@ The target platform is **x86_64 KVM/QEMU virtual machines**. The system boots fr
 │  │              Linux Kernel 7.2.0              │   │
 │  │  • x86_64, KVM guest optimized               │   │
 │  │  • /proc/rweezy identity interface           │   │
-│  │  • Virtio drivers (block, net, SCSI)         │   │
+│  │  • Virtio drivers (block, net, SCSI, GPU)    │   │
 │  │  • ext4, networking, modules                 │   │
 │  └──────────────────────────────────────────────┘   │
 │                                                     │
 │  ┌──────────────────────────────────────────────┐   │
-│  │          BusyBox 1.39.0 Userspace            │   │
-│  │  • Statically linked (~408 applets)          │   │
+│  │          BusyBox 1.38.0 Userspace            │   │
+│  │  • Statically linked (hundreds of applets)   │   │
 │  │  • /bin/sh (ash shell)                       │   │
 │  │  • Core utilities (ls, cat, cp, mv, etc.)    │   │
 │  │  • Networking (ip, udhcpc, wget)             │   │
@@ -58,9 +59,10 @@ The target platform is **x86_64 KVM/QEMU virtual machines**. The system boots fr
 │  └──────────────────────────────────────────────┘   │
 │                                                     │
 │  ┌──────────────────────────────────────────────┐   │
-│  │           Custom Init Scripts                │   │
-│  │  • initramfs/init (stage 1)                  │   │
-│  │  • rootfs/init (stage 2)                     │   │
+│  │        Rust Init (crates/rweezy-init)        │   │
+│  │  • initramfs stage: mount + switch_root      │   │
+│  │  • real-root stage: network + shell          │   │
+│  │  • optional framebuffer-console desktop      │   │
 │  │  • DHCP handler (udhcpc default.script)      │   │
 │  └──────────────────────────────────────────────┘   │
 │                                                     │
@@ -77,7 +79,7 @@ The target platform is **x86_64 KVM/QEMU virtual machines**. The system boots fr
 
 ## Build System
 
-The build is orchestrated by a Rust tool (`crates/rweezy-build`). `build.sh` is a thin wrapper that builds and runs it.
+The build is orchestrated by a Rust tool (`crates/rweezy-build`). `build.sh` is a thin wrapper that builds and runs it. For day-to-day use, `run.sh` builds only when the images are missing and then boots them with QEMU.
 
 ### Build Steps
 
@@ -133,12 +135,20 @@ These are the minimal set required for the initramfs init script to function.
 
 | Dependency | Purpose |
 |-----------|---------|
-| GCC | Compiles kernel and BusyBox |
-| GNU Make | Build orchestration |
-| cpio | Creates initramfs archive (newc format) |
-| gzip | Compresses initramfs |
-| nproc | Detects CPU count for parallel builds |
-| find | Lists files for cpio archive |
+| GCC (15.x or compatible) | Compiles kernel and BusyBox |
+| Rust toolchain + `rust-src` | Builds `rweezy-build`, `rweezy-init`, and the kernel's Rust `/proc/rweezy` component |
+| `bindgen`, `clang`, `libclang`, `llvm` | Generates kernel Rust bindings (`LIBCLANG_PATH` may be needed) |
+| `libelf-dev` (`gelf.h`) | Required by kernel objtool, which is enabled for ORC unwinding |
+| GNU Make, `bison`, `flex` | Kernel/BusyBox build orchestration |
+| `curl`, `tar`, `patch` | Downloads and applies upstream sources/patches |
+| `cpio`, `find` | Creates initramfs archive (newc format) |
+| `gzip` | Compresses initramfs |
+| `mkfs.ext4`, `truncate` | Creates the ext4 disk image |
+| `nproc` | Detects CPU count for parallel builds |
+| QEMU (`qemu-system-x86_64`) | Optional: boots the built images / smoke test |
+
+Generated paths (`build/`, `disk/*.img`, `src/`, `initramfs-build/`, `target/`) are
+listed in `.gitignore` and should not be committed.
 
 ---
 
@@ -156,7 +166,7 @@ These are the minimal set required for the initramfs init script to function.
 - `CONFIG_64BIT=y` — 64-bit kernel
 - `CONFIG_X86_64=y` — x86_64 target
 - `CONFIG_SMP=y` — Symmetric multiprocessing
-- `CONFIG_NR_CPUS=256` — Maximum 256 CPUs
+- `CONFIG_NR_CPUS=64` — Maximum 64 CPUs
 
 #### Virtualization
 - `CONFIG_KVM_GUEST=y` — KVM paravirtualized guest
@@ -164,7 +174,6 @@ These are the minimal set required for the initramfs init script to function.
 - `CONFIG_VIRTIO_BLK=y` — Virtio block device driver
 - `CONFIG_VIRTIO_NET=y` — Virtio network device driver
 - `CONFIG_SCSI_VIRTIO=y` — Virtio SCSI driver
-- `CONFIG_PCI_IOV=y` — PCI SR-IOV support
 
 #### Filesystem
 - `CONFIG_EXT4_FS=y` — ext4 filesystem (root partition)
@@ -183,7 +192,26 @@ These are the minimal set required for the initramfs init script to function.
 - `CONFIG_HZ_1000=y` — 1000 Hz tick rate (low latency)
 - `CONFIG_PREEMPT_LAZY=y` — Preemptible kernel
 - `CONFIG_MODULES=y` — Loadable kernel modules
+- `CONFIG_RUST=y` — Rust support (required by `/proc/rweezy`)
 - `CONFIG_RWEEZY=y` — Rweezy OS identity interface
+- `CONFIG_OBJTOOL=y` — Kernel object validation (normal x86_64 default)
+- `CONFIG_UNWINDER_ORC=y` — ORC stack unwinder (normal x86_64 default)
+
+Objtool needs libelf (`gelf.h`, usually from `libelf-dev`). If that dependency
+is genuinely unavailable, the local fallback is to disable objtool/ORC and select
+the frame-pointer unwinder, but the repository config keeps the safer defaults.
+
+#### Framebuffer / Desktop
+- `CONFIG_VT=y` — Virtual terminals
+- `CONFIG_DRM=y` — Direct Rendering Manager
+- `CONFIG_DRM_VIRTIO_GPU=y` — Virtio GPU driver for the QEMU graphical device
+- `CONFIG_DRM_SIMPLEDRM=y` — Simple framebuffer DRM fallback
+- `CONFIG_DRM_FBDEV_EMULATION=y` — DRM fbdev compatibility (provides `/dev/fb0`)
+- `CONFIG_FRAMEBUFFER_CONSOLE=y` — Framebuffer console (`tty0`)
+
+These options are required for the graphical desktop window and only take effect
+after rebuilding the kernel. The optional desktop menu itself is a userspace
+script and can also run over the serial console.
 
 #### Hardware
 - `CONFIG_SATA_AHCI=y` — SATA AHCI controller
@@ -195,10 +223,16 @@ These are the minimal set required for the initramfs init script to function.
 
 The Rweezy kernel includes the following custom additions to the upstream Linux 7.2.0 source:
 
-1. **`src/linux/fs/proc/rweezy.c`** — Custom `/proc/rweezy` proc entry
-2. **`src/linux/fs/proc/Kconfig`** — Added `CONFIG_RWEEZY` option
+1. **`kernel/rweezy.rs`** → `src/linux/fs/proc/rweezy.rs` — Rust `/proc/rweezy` proc entry
+2. **`src/linux/fs/proc/Kconfig`** — Added `CONFIG_RWEEZY` option (depends on `RUST`)
 3. **`src/linux/fs/proc/Makefile`** — Added build rule for `rweezy.o`
-4. **`src/linux/localversion-rweezy`** — Contains `-rweezy` suffix
+4. **`src/linux/rust/bindings/bindings_helper.h`** — Exposes procfs/utsname headers to bindgen
+5. **`src/linux/localversion-rweezy`** — Contains `-rweezy` suffix
+
+The patch source of truth is `kernel/rweezy.patch`; `kernel/rweezy.rs` is copied
+into the tree by the build orchestrator as a safety net. The component uses the
+kernel Rust API (`kernel::Module`, `SeqFile`), so a kernel built with
+`CONFIG_RUST=y` is required.
 
 ---
 
@@ -206,10 +240,10 @@ The Rweezy kernel includes the following custom additions to the upstream Linux 
 
 ### Version
 
-- **BusyBox 1.39.0**
+- **BusyBox 1.38.0** (downloaded by the build orchestrator)
 - **Static linking** (`CONFIG_STATIC=y`) — no shared library dependencies
-- **891 configuration options enabled**
-- **408 applet symlinks** generated
+- **Defconfig-based configuration** with `CONFIG_STATIC=y` and `CONFIG_TC` disabled
+- **Hundreds of applet symlinks** generated by `make install`
 
 ### Key Applets
 
@@ -248,7 +282,7 @@ The initramfs (initial RAM filesystem) is the first userspace environment loaded
 
 ```
 initramfs-build/
-├── init              # Init script (PID 1)
+├── init              # Rust rweezy-init binary (PID 1)
 ├── bin/
 │   ├── busybox       # Statically linked BusyBox
 │   ├── sh → busybox
@@ -257,7 +291,9 @@ initramfs-build/
 │   ├── cttyhack → busybox
 │   ├── setsid → busybox
 │   ├── sleep → busybox
-│   └── mkdir → busybox
+│   ├── mkdir → busybox
+│   ├── ip → busybox
+│   └── udhcpc → busybox
 ├── dev/              # Device nodes (devtmpfs mount point)
 ├── proc/             # Proc filesystem mount point
 ├── sys/              # Sysfs mount point
@@ -266,19 +302,23 @@ initramfs-build/
 └── newroot/          # Mount point for real root filesystem
 ```
 
-### Init Script Behavior
+### Initramfs Init Behavior (Rust)
 
-The `initramfs/init` script executes the following sequence:
+The initramfs `/init` is the Rust `rweezy-init` binary (`crates/rweezy-init`). It
+runs the following sequence (see `do_initramfs` in `crates/rweezy-init/src/main.rs`):
 
-1. Displays the Rweezy welcome banner
+1. Displays the Rweezy welcome banner (`Welcome to Rweezy`)
 2. Mounts `/proc`, `/sys`, `/dev` (kernel virtual filesystems)
-3. Creates `/newroot` mount point
+3. Creates the `/newroot` mount point
 4. Waits 1 second for the virtio disk to become ready
-5. Mounts `/dev/vda` (ext4) to `/newroot`
-6. If mount fails → drops to emergency shell (`setsid cttyhack /bin/sh`)
+5. Mounts `/dev/vda` (ext4) at `/newroot`
+6. If mount fails → drops to an emergency shell (`setsid cttyhack /bin/sh`)
 7. Creates `/proc`, `/sys`, `/dev` directories in `/newroot`
-8. Moves virtual filesystems from old root to `/newroot`
+8. Moves the virtual filesystems from the old root to `/newroot`
 9. Executes `switch_root /newroot /init` to pivot into the real root
+
+The legacy shell implementation is kept at `initramfs/init` for reference, but it
+is only used if the Rust init binary is missing at build time.
 
 ### Initramfs Archive Creation
 
@@ -301,18 +341,21 @@ The root filesystem is stored on the ext4 disk image (`disk/rweezy.img`) and con
 
 ```
 rootfs/
-├── init                          # Root init script (PID 1 after switch_root)
-├── init.backup                   # Alternate init (no switch_root)
-├── init.network                  # Alternate init with network + switch_root
-├── init-realroot                 # Another switch_root variant
+├── init                          # Rust rweezy-init binary (PID 1 after switch_root)
+├── etc/rweezy.realroot           # Marker written by the build (real-root mode)
+├── etc/rweezy-desktop            # Optional marker; create to enable the desktop
+├── init.backup                   # Legacy alternate init (no switch_root)
+├── init.network                  # Legacy alternate init with network + switch_root
+├── init-realroot                 # Legacy switch_root variant
 ├── bin/
 │   ├── busybox                   # Installed BusyBox binary
 │   ├── sh → busybox              # Shell
-│   ├── ls → busybox              # (and ~408 other applet symlinks)
+│   ├── ls → busybox              # (and hundreds of other applet symlinks)
 │   └── ...
 ├── sbin/                         # System binaries (generated)
 ├── usr/
 │   ├── bin/                      # User binaries (generated)
+│   │   └── rweezy-desktop        # Framebuffer-console desktop menu (overlay)
 │   ├── sbin/                     # System binaries (generated)
 │   └── share/
 │       └── udhcpc/
@@ -325,21 +368,29 @@ rootfs/
 └── var/                          # Variable data
 ```
 
-### Root Init Script (`rootfs/init`)
+### Real-Root Init (`rootfs/init`, Rust)
 
-The root init script runs after `switch_root` and performs:
+After `switch_root`, the same Rust `rweezy-init` binary runs in real-root mode
+(the build writes `/etc/rweezy.realroot` to mark the image). It performs:
 
-1. **Network detection:** Checks if `eth0` exists via `ip link show eth0`
-2. **Interface activation:** Brings up `eth0` with `ip link set eth0 up`
-3. **DHCP:** Runs `udhcpc -i eth0` to obtain an IP address
-4. **Identity display:** Shows `uname -a` and `cat /proc/rweezy`
-5. **Shell launch:** Starts an interactive shell with `setsid cttyhack /bin/sh`
+1. **Mode detection:** Finds `/etc/rweezy.realroot` (or the absence of `/newroot`)
+2. **Filesystem safety net:** Mounts `/proc`, `/sys`, `/dev` if they are not already mounted
+3. **Network detection:** Checks for `eth0` via sysfs or `ip link show eth0`
+4. **Interface activation:** Brings up `eth0` with `ip link set eth0 up`
+5. **DHCP:** Runs `udhcpc -i eth0` with the installed event-handler script
+6. **Identity display:** Prints `uname`-style information and `/proc/rweezy`
+7. **Optional desktop:** If `rweezy.desktop=1` is on the kernel command line or
+   `/etc/rweezy-desktop` exists, launches `/usr/bin/rweezy-desktop` and
+   supervises it (falling back to the shell when it exits)
+8. **Shell launch:** Starts an interactive shell with `setsid cttyhack /bin/sh`
 
-### Init Script Variants
+### Legacy Init Variants
+
+`rootfs/init` is replaced by the Rust binary at build time. The following legacy
+shell variants are retained for reference/debugging:
 
 | Script | Description | Use Case |
 |--------|-------------|----------|
-| `rootfs/init` | Networking + shell (active) | Default boot |
 | `rootfs/init.backup` | Mounts proc/sys/dev + shell | Debugging without switch_root |
 | `rootfs/init.network` | Network + switch_root | Alternate boot path |
 | `rootfs/init-realroot` | switch_root variant | Alternate boot path |
@@ -353,9 +404,9 @@ The root init script runs after `switch_root` and performs:
 ```
 1. BIOS/UEFI loads kernel (build/vmlinuz) and initramfs (build/initramfs.cpio.gz)
 2. Kernel initializes, extracts initramfs to rootfs
-3. Kernel executes /init (initramfs/init) as PID 1
-4. initramfs/init mounts /proc, /sys, /dev
-5. Mounts /dev/vda (ext4) to /newroot
+3. Kernel executes /init (Rust rweezy-init) as PID 1
+4. rweezy-init mounts /proc, /sys, /dev
+5. Mounts /dev/vda (ext4) at /newroot
 6. Moves virtual filesystems to /newroot
 7. Executes switch_root /newroot /init
 ```
@@ -363,11 +414,11 @@ The root init script runs after `switch_root` and performs:
 ### Stage 2: Real Root
 
 ```
-8. Kernel executes /init (rootfs/init) as PID 1 on real root
+8. Kernel executes /init (Rust rweezy-init) as PID 1 on real root
 9. Detects eth0 network interface
 10. Brings up eth0 and runs udhcpc for DHCP
-11. Displays uname -a (kernel version)
-12. Displays /proc/rweezy (Rweezy identity)
+11. Displays kernel identity (uname-style) and /proc/rweezy
+12. Optionally launches the desktop menu (rweezy.desktop=1 or /etc/rweezy-desktop)
 13. Launches interactive shell (setsid cttyhack /bin/sh)
 ```
 
@@ -386,7 +437,7 @@ Kernel Loading (vmlinuz + initramfs.cpio.gz)
 Kernel Initialization
   │
   ▼
-initramfs/init (PID 1)
+rweezy-init (PID 1)
   │
   ├── Mount /proc, /sys, /dev
   ├── Mount /dev/vda → /newroot (ext4)
@@ -395,12 +446,14 @@ initramfs/init (PID 1)
   └── switch_root /newroot /init
         │
         ▼
-rootfs/init (PID 1 on real root)
+rweezy-init real-root mode (PID 1)
   │
   ├── ip link set eth0 up
   ├── udhcpc -i eth0
   ├── uname -a
   ├── cat /proc/rweezy
+  ├── if rweezy.desktop=1 or /etc/rweezy-desktop exists
+  │     └── run /usr/bin/rweezy-desktop (menu)
   └── exec setsid cttyhack /bin/sh
         │
         ▼
@@ -459,6 +512,83 @@ esac
 
 ---
 
+## Desktop Session
+
+Rweezy ships an optional minimal desktop session implemented as the shell script
+`/usr/bin/rweezy-desktop` (source: `rootfs/usr/bin/rweezy-desktop`). It draws a
+colored bar and a text menu on the Linux virtual/framebuffer console and offers
+shell, system information, `/proc/rweezy`, networking, process listing, reboot
+and power-off actions.
+
+**It is not X11 or Wayland.** There is no display server, window manager, or
+graphical toolkit; the "desktop" is a framebuffer-console menu. It works on the
+serial console as well as on a real framebuffer.
+
+### Enabling the desktop
+
+The desktop is enabled explicitly, or automatically on a graphical framebuffer
+console. `rweezy-init` starts it when any of these is true:
+
+| Method | How |
+|--------|-----|
+| Kernel command line | Add `rweezy.desktop=1` to `-append` |
+| Marker file | Create `/etc/rweezy-desktop` in the root filesystem |
+| Auto-detection | A framebuffer (`/dev/fb0` or DRM card) exists and the console is not serial-only (e.g. no `console=ttyS0`) |
+
+Example of creating the marker persistently in the disk image:
+
+```bash
+sudo mount -o loop disk/rweezy.img /mnt
+sudo touch /mnt/etc/rweezy-desktop
+sudo umount /mnt
+```
+
+Or add `rootfs/etc/rweezy-desktop` before building so it is included in the image.
+Serial-only boots (for example `console=ttyS0`) stay on the shell unless
+`rweezy.desktop=1` is explicitly added. If the desktop process exits, or
+`rweezy-desktop` cannot be found, init falls back to the normal shell. You can
+also run `rweezy-desktop` manually from a shell to reopen the menu.
+
+### Serial-console desktop
+
+```bash
+qemu-system-x86_64 \
+  -kernel build/vmlinuz \
+  -initrd build/initramfs.cpio.gz \
+  -drive file=disk/rweezy.img,format=raw,if=virtio \
+  -append "root=/dev/vda rw console=ttyS0 rweezy.desktop=1" \
+  -nographic \
+  -m 512M
+```
+
+### Graphical framebuffer desktop
+
+Attach a virtio GPU and use a graphical QEMU display. Omit `console=ttyS0` (and
+`-nographic`) so the kernel console stays on the framebuffer (`tty0`):
+
+```bash
+qemu-system-x86_64 \
+  -kernel build/vmlinuz \
+  -initrd build/initramfs.cpio.gz \
+  -drive file=disk/rweezy.img,format=raw,if=virtio \
+  -device virtio-gpu-pci \
+  -display gtk \
+  -append "root=/dev/vda rw rweezy.desktop=1" \
+  -m 512M
+```
+
+### Kernel requirements
+
+The checked-in `kernel/rweezy.config` enables the needed DRM/fbdev console
+support (`CONFIG_DRM_VIRTIO_GPU`, `CONFIG_DRM_SIMPLEDRM`,
+`CONFIG_DRM_FBDEV_EMULATION`, `CONFIG_FRAMEBUFFER_CONSOLE`, `CONFIG_VT`). These
+options take effect only after the kernel is rebuilt — if `build/vmlinuz` predates
+desktop support or the config was changed, run `./build.sh` again. A missing
+`/dev/fb0` or a blank graphical window usually means the kernel was not rebuilt
+with these options.
+
+---
+
 ## Disk Image
 
 ### Pre-built Image
@@ -500,56 +630,68 @@ sudo mkfs.ext4 -L RWEEZY /dev/loop0p1
 
 ---
 
-## Custom Kernel Module
+## Custom Kernel Interface
 
 ### `/proc/rweezy` Interface
 
-**Source:** `src/linux/fs/proc/rweezy.c`
+**Source:** `kernel/rweezy.rs` (copied to `src/linux/fs/proc/rweezy.rs` by the build)
 
-This kernel module creates a read-only entry at `/proc/rweezy` that exposes the following information:
+This Rust `kernel::Module` creates a read-only entry at `/proc/rweezy` that exposes
+the following information:
 
 ```
 Rweezy OS
 Kernel: 7.2.0-rweezy-08dbfad3f504
 Rweezy ABI: 1
-Build: #1 SMP PREEMPT_DYNAMIC Mon Aug 31 2026
+Build: #1 SMP PREEMPT_DYNAMIC x86_64
 ```
 
 ### Implementation Details
 
-```c
-static int rweezy_proc_show(struct seq_file *m, void *v)
-{
-    seq_puts(m, "Rweezy OS\n");
-    seq_printf(m, "Kernel: %s\n", utsname()->release);
-    seq_puts(m, "Rweezy ABI: 1\n");
-    seq_printf(m, "Build: %s\n", utsname()->version);
-    return 0;
+The module uses the kernel's Rust `SeqFile` abstraction plus the `bindings` crate
+to register a `proc_ops` table:
+
+```rust
+unsafe extern "C" fn rweezy_show(
+    m: *mut bindings::seq_file,
+    _v: *mut c_void,
+) -> c_int {
+    let seq = unsafe { SeqFile::from_raw(m) };
+    seq_print!(seq, "Rweezy OS\n");
+
+    let uts = unsafe { &(*core::ptr::addr_of!(bindings::init_uts_ns)).name };
+    // release / version / machine are parsed from the C strings...
+    seq_print!(seq, "Kernel: {}\n", release);
+    seq_print!(seq, "Rweezy ABI: {}\n", RWEEZY_ABI_VERSION);
+    seq_print!(seq, "Build: {} {}\n", version, machine);
+    0
 }
 ```
 
-- Uses `proc_create_single()` for a simple read-only proc entry
-- Calls `pde_make_permanent()` to prevent the entry from being removed
-- Registered via `fs_initcall()` (called during filesystem initialization)
+- Registers `proc_create()` with mode `0444` in `Module::init`
+- Uses `single_open()` / `seq_read` / `single_release` for read-only output
+- Keeps a static `proc_ops` table initialized before registration
+- Requires `CONFIG_RUST=y`; the `kernel/rweezy.patch` also exposes the needed
+  procfs/utsname headers through `rust/bindings/bindings_helper.h`
 
 ### Kconfig Option
 
-```
+```kconfig
 config RWEEZY
-    bool "Rweezy OS identity interface (/proc/rweezy)"
+    bool "Rweezy OS identity interface"
+    default y
     depends on PROC_FS
-    default n
+    depends on RUST
     help
-      Provides a read-only /proc/rweezy file that exposes Rweezy OS
-      identity information including kernel release, ABI version, and
-      build identity.
+      Creates the read-only /proc/rweezy entry which exposes the
+      Rweezy OS identity, kernel version, ABI version and build string.
 ```
 
 ### Build Integration
 
 In `src/linux/fs/proc/Makefile`:
 ```makefile
-proc-$(CONFIG_RWEEZY) += rweezy.o
+proc-$(CONFIG_RWEEZY)	+= rweezy.o
 ```
 
 ---
@@ -572,7 +714,10 @@ proc-$(CONFIG_RWEEZY) += rweezy.o
 | `CONFIG_SCSI_VIRTIO` | y | Virtio SCSI |
 | `CONFIG_EXT4_FS` | y | ext4 filesystem |
 | `CONFIG_BLK_DEV_INITRD` | y | initramfs support |
+| `CONFIG_RUST` | y | Rust support for the kernel |
 | `CONFIG_RWEEZY` | y | Rweezy identity interface |
+| `CONFIG_OBJTOOL` | y | Kernel object validation |
+| `CONFIG_UNWINDER_ORC` | y | ORC stack unwinder |
 | `CONFIG_NET` | y | Networking |
 | `CONFIG_INET` | y | IPv4 |
 | `CONFIG_IPV6` | y | IPv6 |
@@ -581,6 +726,12 @@ proc-$(CONFIG_RWEEZY) += rweezy.o
 | `CONFIG_MODULES` | y | Loadable modules |
 | `CONFIG_EFI` | y | EFI boot |
 | `CONFIG_SATA_AHCI` | y | SATA AHCI |
+| `CONFIG_VT` | y | Virtual terminals |
+| `CONFIG_DRM` | y | Direct Rendering Manager |
+| `CONFIG_DRM_VIRTIO_GPU` | y | Virtio GPU (QEMU graphical device) |
+| `CONFIG_DRM_SIMPLEDRM` | y | Simple framebuffer DRM fallback |
+| `CONFIG_DRM_FBDEV_EMULATION` | y | DRM fbdev compatibility (`/dev/fb0`) |
+| `CONFIG_FRAMEBUFFER_CONSOLE` | y | Framebuffer console (`tty0`) |
 
 ### BusyBox Configuration (`src/busybox/.config`)
 
@@ -591,13 +742,30 @@ proc-$(CONFIG_RWEEZY) += rweezy.o
 | `CONFIG_STATIC` | y | Statically linked |
 | `CONFIG_CROSS_COMPILER_PREFIX` | "" | Native compilation |
 | `CONFIG_PREFIX` | (set at build) | Install prefix |
-| `CONFIGASH` | y | ash shell |
+| `CONFIG_ASH` | y | ash shell |
 | `CONFIG_FEATURE_SH_MATH` | y | Shell math support |
 | `CONFIG_FEATURE_SH_ESCAPED_N` | y | Escaped newlines |
 
 ---
 
 ## QEMU Usage
+
+### One-Command Launcher (recommended)
+
+`run.sh` builds the OS when needed and boots it with sensible defaults:
+
+```bash
+./run.sh                 # desktop if DISPLAY/WAYLAND is available, else serial shell
+./run.sh --build         # force a full rebuild, then run
+./run.sh --serial        # terminal shell (-nographic)
+./run.sh --desktop       # graphical framebuffer desktop window
+./run.sh --verify        # headless boot smoke test (shell + desktop)
+./run.sh --ephemeral     # boot a throwaway copy of the disk image
+./run.sh --help          # full option list
+```
+
+It supports `KERNEL`, `INITRD`, `DISK`, `QEMU`, `MEMORY`, `CPUS`, and
+`DISPLAY_BACKEND` environment overrides and returns nonzero on failure.
 
 ### Basic Boot
 
@@ -635,6 +803,36 @@ qemu-system-x86_64 \
   -m 512M
 ```
 
+### With Desktop Session (Serial)
+
+```bash
+qemu-system-x86_64 \
+  -kernel build/vmlinuz \
+  -initrd build/initramfs.cpio.gz \
+  -drive file=disk/rweezy.img,format=raw,if=virtio \
+  -append "root=/dev/vda rw console=ttyS0 rweezy.desktop=1" \
+  -nographic \
+  -m 512M
+```
+
+### With Desktop Session (Graphical Framebuffer)
+
+```bash
+qemu-system-x86_64 \
+  -kernel build/vmlinuz \
+  -initrd build/initramfs.cpio.gz \
+  -drive file=disk/rweezy.img,format=raw,if=virtio \
+  -device virtio-gpu-pci \
+  -display gtk \
+  -append "root=/dev/vda rw rweezy.desktop=1" \
+  -m 512M
+```
+
+Omit `console=ttyS0`/`-nographic` for the graphical window so the kernel console
+uses the framebuffer (`tty0`). The desktop is a framebuffer-console menu, not
+X11/Wayland. See [Desktop Session](#desktop-session) for enabling it via
+`/etc/rweezy-desktop` and the kernel config requirements.
+
 ### QEMU Options Reference
 
 | Option | Description |
@@ -646,6 +844,8 @@ qemu-system-x86_64 \
 | `-m` | Amount of RAM (e.g., `512M`, `1G`) |
 | `-netdev user` | User-mode networking (NAT) |
 | `-device virtio-net-pci` | Virtio network device |
+| `-device virtio-gpu-pci` | Virtio GPU for framebuffer/graphical output |
+| `-display gtk` | QEMU graphical window |
 | `-nographic` | Disable graphical output |
 | `-serial mon:stdio` | Redirect serial console to terminal |
 | `-smp` | Number of CPUs (e.g., `-smp 4`) |
@@ -665,6 +865,40 @@ qemu-system-x86_64 \
   -m 1G
 ```
 
+### Boot Smoke Test
+
+`scripts/boot-smoke-test.sh` boots the built images headlessly, captures the
+serial console, and verifies that the expected boot markers appear. It exits
+nonzero on timeout or when a marker is missing, so it can be used manually or in
+an optional CI job with prebuilt artifacts.
+
+```bash
+# Defaults: build/vmlinuz, build/initramfs.cpio.gz, disk/rweezy.img, 90s.
+./scripts/boot-smoke-test.sh
+
+# Override inputs and command line.
+KERNEL=build/vmlinuz \
+INITRD=build/initramfs.cpio.gz \
+DISK=disk/rweezy.img \
+TIMEOUT=120 \
+APPEND="root=/dev/vda rw console=ttyS0" \
+./scripts/boot-smoke-test.sh
+
+# Opt in to KVM acceleration.
+KVM=1 ./scripts/boot-smoke-test.sh
+
+# Desktop mode: appends rweezy.desktop=1 and expects the desktop markers.
+DESKTOP=1 ./scripts/boot-smoke-test.sh
+MODE=desktop ./scripts/boot-smoke-test.sh
+```
+
+The default `MODE=shell` requires `Welcome to Rweezy`, `Rweezy userspace
+started`, `Rweezy ABI:` and a shell prompt. `MODE=desktop` (or `DESKTOP=1`)
+appends `rweezy.desktop=1` to the kernel command line unless it is already
+present, requires `Starting Rweezy desktop...` and `Rweezy Desktop Menu`, and
+does not require the shell prompt; a fallback to the shell fails the check. The
+full serial log is kept in a temporary file and printed only when the test fails.
+
 ---
 
 ## Troubleshooting
@@ -681,7 +915,7 @@ qemu-system-x86_64 \
 - Verify the disk image exists: `ls -lh disk/rweezy.img`
 - Check the disk image is valid: `file disk/rweezy.img`
 - Ensure the disk is formatted as ext4: `blkid disk/rweezy.img`
-- The init script will drop to an emergency shell on failure
+- The Rust init drops to an emergency shell on failure
 
 ### Network doesn't come up
 
@@ -689,6 +923,20 @@ qemu-system-x86_64 \
 - Check if `eth0` exists: `ip link show`
 - Try manual DHCP: `udhcpc -i eth0`
 - Check the DHCP script: `cat /usr/share/udhcpc/default.script`
+
+### Desktop session doesn't start
+
+- Verify the trigger: `cat /proc/cmdline | grep rweezy.desktop=1`,
+  `ls -l /etc/rweezy-desktop`, or check that `/dev/fb0` exists when relying on
+  framebuffer auto-detection
+- Confirm the script exists and is executable: `ls -l /usr/bin/rweezy-desktop`
+- Check the serial log for `[rweezy-init] desktop requested but ... not found`
+  or `[rweezy-init] failed to start ...`
+- A blank graphical window usually means the kernel lacks framebuffer/DRM
+  support; rebuild with `./build.sh` after checking the `CONFIG_DRM*` and
+  `CONFIG_FRAMEBUFFER_CONSOLE` options
+- Run `./scripts/boot-smoke-test.sh` (default) or
+  `DESKTOP=1 ./scripts/boot-smoke-test.sh` to automate the check
 
 ### /proc/rweezy not found
 
@@ -698,7 +946,11 @@ qemu-system-x86_64 \
 
 ### Build fails
 
-- Ensure all dependencies are installed (gcc, make, cpio, gzip)
+- Ensure all dependencies are installed (gcc, make, cpio, gzip, Rust + `rust-src`,
+  `bindgen`, `clang`/`libclang`, `libelf-dev`)
+- If bindgen cannot find libclang, set `LIBCLANG_PATH` (for example
+  `export LIBCLANG_PATH=/usr/lib/llvm-18/lib`)
+- If the kernel build reports a missing `gelf.h`, install `libelf-dev`
 - Check that source trees exist in `src/linux/` and `src/busybox/`
 - Verify sufficient disk space (2+ GB)
 - Check compiler output for specific errors
@@ -723,10 +975,10 @@ qemu-system-x86_64 \
 3. Rebuild: `cd src/busybox && make -j$(nproc)`
 4. Reinstall: `cd src/busybox && make CONFIG_PREFIX=../rootfs install`
 
-#### Init Script Changes
+#### Init Changes
 
-1. Edit `initramfs/init` (stage 1) or `rootfs/init` (stage 2)
-2. Rebuild initramfs: `./build.sh` (runs steps 4-5 only if kernel/BusyBox unchanged)
+1. Edit `crates/rweezy-init/src/main.rs` (both the initramfs and real-root stages)
+2. Rebuild: `./build.sh` (reinstalls `rweezy-init` into rootfs and initramfs)
 
 #### Root Filesystem Changes
 
@@ -739,13 +991,17 @@ qemu-system-x86_64 \
 The primary testing method is booting in QEMU:
 
 ```bash
-# Quick rebuild and test
+# Quick rebuild and headless test
 ./build.sh && qemu-system-x86_64 \
   -kernel build/vmlinuz \
   -initrd build/initramfs.cpio.gz \
   -drive file=disk/rweezy.img,format=raw,if=virtio \
-  -append "root=/dev/vda rw" \
+  -append "root=/dev/vda rw console=ttyS0" \
+  -nographic \
   -m 512M
+
+# Or run the automated boot check against existing artifacts.
+./scripts/boot-smoke-test.sh
 ```
 
 ### Git Workflow
@@ -766,9 +1022,9 @@ git log --oneline
 
 ### Adding New Features
 
-1. **New kernel module:** Add source to `src/linux/`, update `Kconfig` and `Makefile`
+1. **New kernel component:** Add the source/patch under `kernel/`, then update the kernel patch's `Kconfig` and `Makefile` hunks
 2. **New BusyBox applet:** Enable in `src/busybox/.config` via `make menuconfig`
-3. **New init script variant:** Create in `rootfs/` with a descriptive name
+3. **New init behavior:** Extend `crates/rweezy-init/src/main.rs`
 4. **New userspace tool:** Add to `rootfs/` or enable in BusyBox config
 
 ---
@@ -783,8 +1039,11 @@ git log --oneline
 | `initramfs/` | Initramfs source templates | No |
 | `initramfs-build/` | Initramfs staging tree | Yes |
 | `iso/` | ISO image output (reserved) | — |
-| `kernel/` | Saved kernel configs | No |
+| `kernel/` | Kernel config, Rust `/proc/rweezy` source and patch | No |
 | `rootfs/` | Root filesystem overlay | Partial |
-| `scripts/` | Helper scripts (reserved) | — |
-| `src/linux/` | Linux kernel source | No |
-| `src/busybox/` | BusyBox source | No |
+| `scripts/` | Helper scripts (e.g. `boot-smoke-test.sh`) | No |
+| `src/linux/` | Linux kernel source | Yes (downloaded) |
+| `src/busybox/` | BusyBox source | Yes (downloaded) |
+
+Top-level entrypoints: `build.sh` builds the images only; `run.sh` builds when
+needed and launches QEMU (serial shell or graphical desktop).

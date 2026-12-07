@@ -58,9 +58,388 @@ fn which(name: &str) -> bool {
 }
 
 fn require_command(name: &str) {
-    if !which(name) {
-        die(&format!("Required command not found: {}", name));
+    if which(name) {
+        return;
     }
+    let mut msg = format!(
+        "Required command not found: {}\n  Install the package that provides `{}` and make sure it is on PATH.",
+        name, name
+    );
+    if let Some(hint) = package_hint(name) {
+        msg.push_str("\n  ");
+        msg.push_str(hint);
+    }
+    die(&msg);
+}
+
+fn package_hint(name: &str) -> Option<&'static str> {
+    match name {
+        "bindgen" => Some(
+            "Debian/Ubuntu: sudo apt install bindgen | Fedora: sudo dnf install bindgen-cli | or: cargo install bindgen-cli",
+        ),
+        "clang" => Some("Debian/Ubuntu: sudo apt install clang libclang-dev"),
+        "gcc" | "ld" | "make" => Some("Debian/Ubuntu: sudo apt install build-essential"),
+        "bison" | "flex" => Some("Debian/Ubuntu: sudo apt install bison flex"),
+        "cpio" => Some("Debian/Ubuntu: sudo apt install cpio"),
+        "mkfs.ext4" => Some("Debian/Ubuntu: sudo apt install e2fsprogs"),
+        "patch" => Some("Debian/Ubuntu: sudo apt install patch"),
+        "curl" | "tar" | "gzip" => Some("Debian/Ubuntu: sudo apt install curl tar gzip"),
+        _ => None,
+    }
+}
+
+const LLVM_CONFIG_NAMES: &[&str] = &[
+    "llvm-config",
+    "llvm-config-23",
+    "llvm-config-22",
+    "llvm-config-21",
+    "llvm-config-20",
+    "llvm-config-19",
+    "llvm-config-18",
+    "llvm-config-17",
+    "llvm-config-16",
+    "llvm-config-15",
+    "llvm-config-14",
+];
+
+const LIBCLANG_COMMON_DIRS: &[&str] = &[
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+    "/usr/lib",
+    "/usr/local/lib",
+    "/lib/x86_64-linux-gnu",
+    "/usr/local/opt/llvm/lib",
+    "/opt/homebrew/opt/llvm/lib",
+];
+
+fn find_llvm_config() -> Option<String> {
+    for name in LLVM_CONFIG_NAMES {
+        if which(name) {
+            return Some((*name).to_string());
+        }
+    }
+    for version in 14..=23 {
+        let candidate = PathBuf::from(format!("/usr/lib/llvm-{}/bin/llvm-config", version));
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn is_libclang_name(name: &str) -> bool {
+    if name == "libclang.so" || name == "libclang.dylib" || name.starts_with("libclang.so.") {
+        return true;
+    }
+    match name.strip_prefix("libclang-") {
+        Some(rest) => rest
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+fn dir_has_libclang(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                .any(|name| is_libclang_name(&name))
+        })
+        .unwrap_or(false)
+}
+
+fn libclang_dir_from(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        if dir_has_libclang(path) {
+            return Some(path.to_path_buf());
+        }
+        return None;
+    }
+    if path.is_file() {
+        let name = path.file_name()?.to_str()?;
+        if is_libclang_name(name) {
+            return path.parent().map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
+fn find_libclang_dir() -> Result<PathBuf, String> {
+    if let Some(raw) = env::var_os("LIBCLANG_PATH") {
+        let path = PathBuf::from(raw);
+        if let Some(dir) = libclang_dir_from(&path) {
+            return Ok(dir);
+        }
+        return Err(format!(
+            "LIBCLANG_PATH={} does not point to a directory containing libclang (or to the library itself)",
+            path.display()
+        ));
+    }
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(llvm_config) = find_llvm_config() {
+        if let Ok(out) = run_capture(&llvm_config, &["--libdir"], None) {
+            let libdir = out.trim();
+            if !libdir.is_empty() {
+                dirs.push(PathBuf::from(libdir));
+            }
+        }
+    }
+    for version in 14..=23 {
+        dirs.push(PathBuf::from(format!("/usr/lib/llvm-{}/lib", version)));
+    }
+    for dir in LIBCLANG_COMMON_DIRS {
+        dirs.push(PathBuf::from(dir));
+    }
+    for dir in &dirs {
+        if dir_has_libclang(dir) {
+            return Ok(dir.clone());
+        }
+    }
+
+    // Last resort: ask the dynamic linker cache where libclang lives.
+    if let Ok(out) = run_capture("ldconfig", &["-p"], None) {
+        for line in out.lines() {
+            if let Some((_, path)) = line.rsplit_once("=>") {
+                if let Some(dir) = libclang_dir_from(Path::new(path.trim())) {
+                    return Ok(dir);
+                }
+            }
+        }
+    }
+
+    Err("no libclang shared library was found".to_string())
+}
+
+fn rust_src_installed() -> bool {
+    if which("rustup") {
+        if let Ok(out) = run_capture("rustup", &["component", "list", "--installed"], None) {
+            if out
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .any(|component| component == "rust-src")
+            {
+                return true;
+            }
+        }
+    }
+
+    // Fallback for non-rustup toolchains: look for the rust-src payload.
+    if let Ok(sysroot) = run_capture("rustc", &["--print", "sysroot"], None) {
+        let core_lib =
+            PathBuf::from(sysroot.trim()).join("lib/rustlib/src/rust/library/core/src/lib.rs");
+        if core_lib.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn require_rust_src() {
+    if rust_src_installed() {
+        return;
+    }
+    die(
+        "Rust-for-Linux requires the Rust core sources (`rust-src`), but they were not found.\n  \
+         Install the component for the active toolchain:\n    rustup component add rust-src\n  \
+         Verify with:\n    rustup component list --installed | grep rust-src\n  \
+         (The kernel looks for core sources under `$(rustc --print sysroot)/lib/rustlib/src/rust/library`.)",
+    );
+}
+
+fn check_libclang() {
+    match find_libclang_dir() {
+        Ok(dir) => {
+            // Normalize LIBCLANG_PATH to the directory bindgen expects. This also
+            // repairs the case where the user pointed it at libclang.so itself.
+            let had_env = env::var_os("LIBCLANG_PATH").is_some();
+            env::set_var("LIBCLANG_PATH", &dir);
+            if had_env {
+                log(&format!("Using libclang from {}", dir.display()));
+            } else {
+                log(&format!(
+                    "Using libclang from {} (exported as LIBCLANG_PATH)",
+                    dir.display()
+                ));
+            }
+        }
+        Err(reason) => {
+            let mut msg = format!(
+                "bindgen cannot locate libclang, which is required by the kernel Rust component.\n  {}",
+                reason
+            );
+            if find_llvm_config().is_none() {
+                msg.push_str(
+                    "\n  No `llvm-config` (or versioned llvm-config-23/22/21/20/19/18/17/16/15/14) was found on PATH or in common LLVM install directories.",
+                );
+            }
+            msg.push_str(
+                "\n  Fix this by installing libclang/LLVM development files:\n    \
+                 Debian/Ubuntu: sudo apt install libclang-dev llvm-dev\n    \
+                 Fedora:        sudo dnf install clang-devel llvm-devel\n    \
+                 Arch:          sudo pacman -S clang llvm\n  \
+                 Or point LIBCLANG_PATH at the directory containing libclang.so:\n    \
+                 export LIBCLANG_PATH=/usr/lib/llvm-18/lib",
+            );
+            die(&msg);
+        }
+    }
+}
+
+fn find_header(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for var in ["CPATH", "C_INCLUDE_PATH"] {
+        if let Some(value) = env::var_os(var) {
+            dirs.extend(env::split_paths(&value));
+        }
+    }
+    for dir in [
+        "/usr/include",
+        "/usr/local/include",
+        "/usr/include/x86_64-linux-gnu",
+        "/usr/include/aarch64-linux-gnu",
+        "/usr/local/opt/llvm/include",
+        "/opt/homebrew/include",
+    ] {
+        dirs.push(PathBuf::from(dir));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+fn config_value<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
+    contents.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix('='))
+            .map(str::trim)
+    })
+}
+
+fn config_enabled(contents: &str, key: &str) -> bool {
+    matches!(config_value(contents, key), Some("y") | Some("m"))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KernelConfig {
+    rust: bool,
+    rweezy: bool,
+    objtool: bool,
+    unwind_orc: bool,
+}
+
+impl KernelConfig {
+    fn from_contents(contents: &str) -> Self {
+        Self {
+            rust: config_enabled(contents, "CONFIG_RUST"),
+            rweezy: config_enabled(contents, "CONFIG_RWEEZY"),
+            objtool: config_enabled(contents, "CONFIG_OBJTOOL"),
+            unwind_orc: config_enabled(contents, "CONFIG_UNWINDER_ORC"),
+        }
+    }
+
+    fn from_file(path: &Path) -> Option<Self> {
+        fs::read_to_string(path)
+            .ok()
+            .map(|contents| Self::from_contents(&contents))
+    }
+
+    fn detect(p: &Paths) -> Self {
+        // The config that will actually be installed takes priority.
+        let rweezy_cfg = p.root.join("kernel/rweezy.config");
+        if let Some(config) = Self::from_file(&rweezy_cfg) {
+            return config;
+        }
+        if let Some(config) = Self::from_file(&p.kernel.join(".config")) {
+            return config;
+        }
+
+        // No config available yet: assume the kernel Rust component is wanted
+        // (the repository enables it) and that objtool is part of the default
+        // x86_64 configuration.
+        Self {
+            rust: true,
+            rweezy: true,
+            objtool: true,
+            unwind_orc: false,
+        }
+    }
+
+    fn rust_required(&self) -> bool {
+        self.rust || self.rweezy
+    }
+}
+
+fn ensure_libelf_headers(config: &KernelConfig) {
+    if !config.objtool && !config.unwind_orc {
+        return;
+    }
+    if find_header("gelf.h").is_some() {
+        return;
+    }
+    let feature = match (config.objtool, config.unwind_orc) {
+        (true, true) => "CONFIG_OBJTOOL and CONFIG_UNWINDER_ORC",
+        (true, false) => "CONFIG_OBJTOOL",
+        (false, true) => "CONFIG_UNWINDER_ORC",
+        (false, false) => unreachable!(),
+    };
+    die(&format!(
+        "Kernel configuration enables {}, but libelf development headers (gelf.h) were not found.\n  \
+         The kernel build tools (objtool/ORC unwinder) need these headers.\n  \
+         Debian/Ubuntu: sudo apt install libelf-dev\n  \
+         Fedora:        sudo dnf install elfutils-libelf-devel\n  \
+         Arch:          sudo pacman -S libelf\n  \
+         Alternatively set CPATH or C_INCLUDE_PATH to the directory containing gelf.h.",
+        feature
+    ));
+}
+
+fn verify_kernel_config(p: &Paths, expected: &KernelConfig, phase: &str) {
+    if !expected.rust && !expected.rweezy {
+        return;
+    }
+
+    let path = p.kernel.join(".config");
+    let contents = fs::read_to_string(&path).unwrap_or_else(|e| {
+        die(&format!(
+            "Failed to read kernel configuration {} {}: {}",
+            path.display(),
+            phase,
+            e
+        ))
+    });
+    let actual = KernelConfig::from_contents(&contents);
+    let mut missing = Vec::new();
+    if expected.rust && !actual.rust {
+        missing.push("CONFIG_RUST");
+    }
+    if expected.rweezy && !actual.rweezy {
+        missing.push("CONFIG_RWEEZY");
+    }
+    if missing.is_empty() {
+        return;
+    }
+
+    die(&format!(
+        "Kernel configuration lost {} {}.\n  \
+         Kconfig drops these options when the Rust-for-Linux prerequisites are unavailable;\n  \
+         CONFIG_RWEEZY also depends on CONFIG_RUST.\n  \
+         Check the following and re-run the build:\n    \
+         - rust-src:  rustup component add rust-src\n    \
+         - bindgen:   install bindgen (distro package) or `cargo install bindgen-cli`\n    \
+         - libclang:  install libclang-dev/llvm-dev, or set LIBCLANG_PATH to the directory containing libclang.so\n    \
+         - toolchain: use a rustc version supported by this kernel\n  \
+         Inspect {} and search for CONFIG_RUST_IS_AVAILABLE for the exact reason.",
+        missing.join(" and "),
+        phase,
+        path.display()
+    ));
 }
 
 fn mkdir_p(p: &Path) {
@@ -185,14 +564,12 @@ fn download_with_fallback(output: &Path, urls: &[&str]) {
             .stderr(std::process::Stdio::inherit())
             .status();
         match status {
-            Ok(s) if s.success() => {
-                if output.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                    ok(&format!(
-                        "Downloaded {}",
-                        output.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    return;
-                }
+            Ok(s) if s.success() && output.metadata().map(|m| m.len() > 0).unwrap_or(false) => {
+                ok(&format!(
+                    "Downloaded {}",
+                    output.file_name().unwrap_or_default().to_string_lossy()
+                ));
+                return;
             }
             _ => {}
         }
@@ -240,7 +617,7 @@ impl Paths {
     }
 }
 
-fn check_dependencies() {
+fn check_dependencies(p: &Paths) {
     log("Checking host dependencies...");
     let tools = [
         "curl",
@@ -266,13 +643,17 @@ fn check_dependencies() {
     for t in tools {
         require_command(t);
     }
-    if !which("llvm-config")
-        && !which("llvm-config-18")
-        && !which("llvm-config-19")
-        && !which("llvm-config-20")
-    {
-        warn("llvm-config not found; kernel Rust build may fail if bindgen cannot locate libclang.");
+
+    let config = KernelConfig::detect(p);
+    if config.rust_required() {
+        log("Kernel Rust component enabled; checking Rust-for-Linux prerequisites...");
+        require_rust_src();
+        check_libclang();
+    } else {
+        log("Kernel Rust component disabled in config; skipping rust-src/libclang checks.");
     }
+    ensure_libelf_headers(&config);
+
     ok("Host dependencies available");
 }
 
@@ -301,21 +682,45 @@ fn bootstrap_linux(p: &Paths) {
             ],
             None,
         )
-        .unwrap_or_else(|e| die(&e));
+        .unwrap_or_else(|e| {
+            die(&format!(
+                "Failed to extract Linux source archive {}: {}",
+                p.kernel_tarball.display(),
+                e
+            ))
+        });
         // detect extracted dir
         let listing = run_capture("tar", &["-tf", p.kernel_tarball.to_str().unwrap()], None)
-            .unwrap_or_else(|e| die(&e));
+            .unwrap_or_else(|e| {
+                die(&format!(
+                    "Failed to inspect Linux source archive {}: {}",
+                    p.kernel_tarball.display(),
+                    e
+                ))
+            });
         let first = listing.lines().next().unwrap_or("");
         let top = first.split('/').next().unwrap_or("");
         if top.is_empty() {
-            die("Kernel archive extraction failed.");
+            die(&format!(
+                "Kernel archive extraction failed: {} does not contain a top-level source directory.",
+                p.kernel_tarball.display()
+            ));
         }
         let extracted = p.root.join("src").join(top);
         if !extracted.is_dir() {
-            die("Kernel archive extraction failed.");
+            die(&format!(
+                "Kernel archive extraction failed: expected directory {} was not created.",
+                extracted.display()
+            ));
         }
-        fs::rename(&extracted, &p.kernel)
-            .unwrap_or_else(|e| die(&format!("move kernel source: {}", e)));
+        fs::rename(&extracted, &p.kernel).unwrap_or_else(|e| {
+            die(&format!(
+                "Failed to move extracted kernel source {} -> {}: {}",
+                extracted.display(),
+                p.kernel.display(),
+                e
+            ))
+        });
         ok("Linux source extracted");
     }
 
@@ -347,18 +752,32 @@ fn bootstrap_linux(p: &Paths) {
                 let _ = fs::remove_file(p.kernel.join("fs/proc/rweezy.c"));
             }
             log("Applying Rweezy kernel patch...");
+            let patch_file = fs::File::open(&patch).unwrap_or_else(|e| {
+                die(&format!(
+                    "Failed to open Rweezy kernel patch {}: {}",
+                    patch.display(),
+                    e
+                ))
+            });
             let status = Command::new("patch")
                 .args(["-p1"])
-                .stdin(
-                    fs::File::open(&patch).unwrap_or_else(|e| die(&format!("open patch: {}", e))),
-                )
+                .stdin(patch_file)
                 .current_dir(&p.kernel)
                 .stdout(std::process::Stdio::inherit())
                 .stderr(std::process::Stdio::inherit())
                 .status()
-                .unwrap_or_else(|e| die(&format!("patch: {}", e)));
+                .unwrap_or_else(|e| die(&format!("Failed to run `patch`: {}", e)));
             if !status.success() {
-                die("Rweezy kernel patch failed.");
+                die(&format!(
+                    "Failed to apply Rweezy kernel patch {}.\n  \
+                     The kernel source may be already patched, locally modified, or from a different Linux version.\n  \
+                     Inspect the rejected hunks with:\n    \
+                     (cd {} && patch -p1 --dry-run < {})\n  \
+                     If the tree is stale, remove it and re-run so it is re-extracted.",
+                    patch.display(),
+                    p.kernel.display(),
+                    patch.display()
+                ));
             }
             ok("Rweezy kernel patch applied");
         }
@@ -379,7 +798,11 @@ fn bootstrap_linux(p: &Paths) {
         let _ = fs::remove_file(&stale_c);
     }
     if !rweezy_rs_dst.is_file() {
-        die("Rweezy Rust proc implementation not found (expected fs/proc/rweezy.rs).");
+        die(&format!(
+            "Rweezy Rust proc implementation is missing: {}\n  \
+             Ensure kernel/rweezy.rs exists, or that kernel/rweezy.patch applies cleanly to the kernel source.",
+            rweezy_rs_dst.display()
+        ));
     }
     let makefile = p.kernel.join("fs/proc/Makefile");
     if !file_has(&makefile, "rweezy.o") {
@@ -388,8 +811,20 @@ fn bootstrap_linux(p: &Paths) {
         let mut f = fs::OpenOptions::new()
             .append(true)
             .open(&makefile)
-            .unwrap_or_else(|e| die(&format!("open Makefile: {}", e)));
-        writeln!(f, "proc-$(CONFIG_RWEEZY) += rweezy.o").unwrap();
+            .unwrap_or_else(|e| {
+                die(&format!(
+                    "Failed to open {} to register the Rweezy object: {}",
+                    makefile.display(),
+                    e
+                ))
+            });
+        writeln!(f, "proc-$(CONFIG_RWEEZY) += rweezy.o").unwrap_or_else(|e| {
+            die(&format!(
+                "Failed to update {} with the Rweezy object rule: {}",
+                makefile.display(),
+                e
+            ))
+        });
     }
 
     // version suffix
@@ -397,16 +832,39 @@ fn bootstrap_linux(p: &Paths) {
 
     // config
     let cfg = p.root.join("kernel/rweezy.config");
-    if cfg.is_file() {
+    let expected = if cfg.is_file() {
         log("Installing Rweezy kernel configuration...");
         copy_file(&cfg, &p.kernel.join(".config"));
+        KernelConfig::from_file(&cfg).unwrap_or_else(|| {
+            die(&format!(
+                "Failed to read Rweezy kernel configuration {}",
+                cfg.display()
+            ))
+        })
     } else if !p.kernel.join(".config").is_file() {
         log("No kernel configuration found.");
         log("Generating default x86_64 configuration...");
-        run("make", &["x86_64_defconfig"], Some(&p.kernel)).unwrap_or_else(|e| die(&e));
-    }
+        run("make", &["x86_64_defconfig"], Some(&p.kernel)).unwrap_or_else(|e| {
+            die(&format!(
+                "Failed to generate default kernel configuration (`make x86_64_defconfig`): {}",
+                e
+            ))
+        });
+        KernelConfig::detect(p)
+    } else {
+        KernelConfig::detect(p)
+    };
+
     log("Updating kernel configuration...");
-    run("make", &["olddefconfig"], Some(&p.kernel)).unwrap_or_else(|e| die(&e));
+    run("make", &["olddefconfig"], Some(&p.kernel)).unwrap_or_else(|e| {
+        die(&format!(
+            "Failed to update kernel configuration (`make olddefconfig`) in {}: {}\n  \
+             Check that the toolchain, headers, and Rust-for-Linux prerequisites are installed.",
+            p.kernel.display(),
+            e
+        ))
+    });
+    verify_kernel_config(p, &expected, "after `make olddefconfig`");
     ok("Kernel configuration ready");
 }
 
@@ -532,16 +990,43 @@ fn build_rweezy_init(p: &Paths) {
 fn build_kernel(p: &Paths) {
     println!();
     println!("[1/6] Building Linux kernel...");
-    if !p.kernel.join("Makefile").is_file() {
-        die("Kernel source missing.");
+    let makefile = p.kernel.join("Makefile");
+    if !makefile.is_file() {
+        die(&format!(
+            "Kernel source is missing or incomplete: {} was not found.",
+            makefile.display()
+        ));
     }
+
+    let expected = KernelConfig::detect(p);
+    verify_kernel_config(p, &expected, "before kernel build");
+    if let Some(actual) = KernelConfig::from_file(&p.kernel.join(".config")) {
+        ensure_libelf_headers(&actual);
+    }
+
     let j = jobs();
     log(&format!("Kernel source: {}", p.kernel.display()));
     log(&format!("Build jobs: {}", j));
-    run("make", &["-j", &j, "bzImage"], Some(&p.kernel)).unwrap_or_else(|e| die(&e));
+    run("make", &["-j", &j, "bzImage"], Some(&p.kernel)).unwrap_or_else(|e| {
+        die(&format!(
+            "Kernel build failed: {}\n  \
+             If the error mentions Rust, bindgen, or libclang, verify the Rust-for-Linux prerequisites:\n    \
+             - rust-src:  rustup component add rust-src\n    \
+             - bindgen:   install the bindgen package or `cargo install bindgen-cli`\n    \
+             - libclang:  install libclang-dev/llvm-dev and/or set LIBCLANG_PATH\n    \
+             - headers:   install libelf-dev (gelf.h) when CONFIG_OBJTOOL/CONFIG_UNWINDER_ORC is enabled\n  \
+             Also verify CONFIG_RUST/CONFIG_RWEEZY are still enabled in {}.",
+            e,
+            p.kernel.join(".config").display()
+        ))
+    });
     let bz = p.kernel.join("arch/x86/boot/bzImage");
     if !bz.is_file() {
-        die("Kernel build completed but bzImage was not produced.");
+        die(&format!(
+            "Kernel build completed but bzImage was not produced at {}.\n  \
+             Check the build output above for errors or a misconfigured kernel.",
+            bz.display()
+        ));
     }
     mkdir_p(&p.build);
     copy_file(&bz, &p.build.join("vmlinuz"));
@@ -755,7 +1240,7 @@ fn cmd_build() {
     println!("       Rweezy Build System");
     println!("       (Rust orchestrator)");
     println!("================================");
-    check_dependencies();
+    check_dependencies(&p);
     mkdir_p(&p.build);
     bootstrap_linux(&p);
     bootstrap_busybox(&p);
@@ -815,5 +1300,47 @@ fn main() -> ExitCode {
             usage();
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_enabled_matches_exact_keys_only() {
+        let contents = "\
+CONFIG_RUST=y
+CONFIG_RUSTC_HAS_SPAN_FILE=y
+# CONFIG_RWEEZY is not set
+CONFIG_OBJTOOL=m
+";
+        assert!(config_enabled(contents, "CONFIG_RUST"));
+        assert!(!config_enabled(contents, "CONFIG_RWEEZY"));
+        assert!(config_enabled(contents, "CONFIG_OBJTOOL"));
+        assert!(!config_enabled(contents, "CONFIG_UNWINDER_ORC"));
+    }
+
+    #[test]
+    fn kernel_config_parses_relevant_flags() {
+        let contents = "\
+CONFIG_RUST=y
+CONFIG_RWEEZY=y
+# CONFIG_OBJTOOL is not set
+CONFIG_UNWINDER_ORC=y
+";
+        let config = KernelConfig::from_contents(contents);
+        assert!(config.rust_required());
+        assert!(!config.objtool);
+        assert!(config.unwind_orc);
+    }
+
+    #[test]
+    fn libclang_names_exclude_cpp_library() {
+        assert!(is_libclang_name("libclang.so"));
+        assert!(is_libclang_name("libclang.so.18"));
+        assert!(is_libclang_name("libclang-21.so.21"));
+        assert!(!is_libclang_name("libclang-cpp.so.22.1"));
+        assert!(!is_libclang_name("libelf.so"));
     }
 }

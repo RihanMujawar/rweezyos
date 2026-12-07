@@ -1,0 +1,77 @@
+#!/bin/sh
+# Minimal Rweezy "desktop" for framebuffer console.
+# No X11/Wayland required.
+
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+export HOME=/root
+export TERM=linux
+
+clear 2>/dev/null || printf '\033c'
+
+# simple color palette (if supported)
+ESC="$(printf '\033')"
+BG="${ESC}[44m"
+FG="${ESC}[97m"
+ACC="${ESC}[96m"
+RST="${ESC}[0m"
+
+draw_bar() {
+    cols=$(stty size 2>/dev/null | awk '{print $2}')
+    [ -n "$cols" ] || cols=80
+    line=$(printf '%*s' "$cols" '' | tr ' ' ' ')
+    printf "%s%s%s%s\n" "$BG" "$FG" "$line" "$RST"
+    printf "%s%s  Rweezy Desktop  |  Kernel: %s  |  $(date 2>/dev/null)%s\n" "$BG" "$FG" "$(uname -r 2>/dev/null)" "$RST"
+    printf "%s%s%s%s\n" "$BG" "$FG" "$line" "$RST"
+}
+
+menu() {
+    echo
+    echo "${ACC}=== Rweezy Desktop Menu ===${RST}"
+    echo " 1) Shell"
+    echo " 2) System info"
+    echo " 3) /proc/rweezy"
+    echo " 4) Network (ip/udhcpc)"
+    echo " 5) Processes (ps)"
+    echo " 6) Reboot"
+    echo " 7) Power off"
+    echo " h) Help"
+    echo " q) Quit to login shell"
+    echo
+}
+
+show_info() {
+    echo "--- uname ---"; uname -a 2>/dev/null
+    echo "--- mem ---"; free 2>/dev/null || cat /proc/meminfo 2>/dev/null | head
+    echo "--- mounts ---"; mount 2>/dev/null | head
+}
+
+show_net() {
+    if command -v ip >/dev/null 2>&1; then
+      ip -4 addr show 2>/dev/null || ip addr show 2>/dev/null
+    else
+      ifconfig 2>/dev/null || echo "no ip tool"
+    fi
+}
+
+draw_bar
+echo "Welcome to Rweezy graphical (framebuffer console) desktop session."
+echo "Tip: run 'rweezy-desktop' anytime to reopen this menu."
+menu
+
+while :; do
+    printf "rweezy-desktop> "
+    read ans || exit 0
+    case "$ans" in
+      1) clear 2>/dev/null || true; echo "Type 'exit' to return to desktop."; /bin/sh -i ;;
+      2) show_info ;;
+      3) cat /proc/rweezy 2>/dev/null || echo "/proc/rweezy not available" ;;
+      4) show_net ;;
+      5) ps w 2>/dev/null || ps ;;
+      6) echo "Rebooting..."; reboot -f 2>/dev/null || reboot || echo "reboot failed" ;;
+      7) echo "Powering off..."; poweroff -f 2>/dev/null || halt -f 2>/dev/null || echo "poweroff failed" ;;
+      h|help) menu ;;
+      q|quit|exit) echo "Leaving desktop session."; exit 0 ;;
+      "") ;;
+      *) echo "Unknown option: $ans (use h for help)" ;;
+    esac
+done
