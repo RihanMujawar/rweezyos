@@ -77,7 +77,7 @@ The target platform is **x86_64 KVM/QEMU virtual machines**. The system boots fr
 
 ## Build System
 
-The entire build is orchestrated by a single script: `build.sh`.
+The build is orchestrated by a Rust tool (`crates/rweezy-build`). `build.sh` is a thin wrapper that builds and runs it.
 
 ### Build Steps
 
@@ -85,12 +85,23 @@ The entire build is orchestrated by a single script: `build.sh`.
 |------|--------|--------|
 | 1/6 | Compile Linux kernel with `make -j$(nproc)` | `build/vmlinuz` (bzImage) |
 | 2/6 | Compile BusyBox with `make -j$(nproc)` | `src/busybox/busybox` |
-| 3/6 | Install BusyBox into rootfs | `rootfs/bin/`, `rootfs/sbin/`, `rootfs/usr/` |
-| 4/6 | Prepare initramfs staging tree | `initramfs-build/` with busybox + symlinks |
+| 3/6 | Install BusyBox into rootfs + install Rust init | `rootfs/` + `/init` (rweezy-init) |
+| 4/6 | Prepare initramfs staging tree | `initramfs-build/` with busybox + Rust init |
 | 5/6 | Create compressed initramfs archive | `build/initramfs.cpio.gz` |
 | 6/6 | Create and populate ext4 disk image | `disk/rweezy.img` |
 
-### Build Variables
+### Build Orchestrator (Rust)
+
+The Rust orchestrator (`rweezy-build`) implements the same pipeline as the original shell script (download/bootstrap sources, apply kernel patch, build kernel + BusyBox, assemble initramfs and ext4 disk image).
+
+Commands:
+
+```bash
+cargo run --release -p rweezy-build -- build   # full OS build
+cargo run --release -p rweezy-build -- init    # build only rweezy-init
+```
+
+### Build Variables (legacy reference)
 
 ```bash
 ROOT="$(cd "$(dirname "$0")" && pwd)"      # Project root
@@ -226,11 +237,11 @@ The BusyBox `.config` file at `src/busybox/.config` controls which applets are c
 
 ## Initramfs
 
-The initramfs (initial RAM filesystem) is the first userspace environment loaded by the kernel. Its sole purpose is to mount the real root filesystem and `switch_root` into it.
+The initramfs (initial RAM filesystem) is the first userspace environment loaded by the kernel. Its sole purpose is to mount the real root filesystem and `switch_root` into it. In Rweezy OS this is handled by the Rust `rweezy-init` binary (used as PID 1).
 
 ### Source
 
-- **Init script:** `initramfs/init`
+- **Init binary/script:** `/init` is the Rust `rweezy-init` binary (legacy shell script kept at `initramfs/init`)
 - **BusyBox binary:** Copied from `rootfs/bin/busybox` during build
 
 ### Initramfs Directory Structure

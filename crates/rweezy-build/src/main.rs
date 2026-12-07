@@ -1,0 +1,819 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+fn log(msg: &str) {
+    println!("[rweezy] {}", msg);
+}
+fn ok(msg: &str) {
+    println!("[OK] {}", msg);
+}
+fn warn(msg: &str) {
+    eprintln!("[WARNING] {}", msg);
+}
+fn die(msg: &str) -> ! {
+    eprintln!("[ERROR] {}", msg);
+    std::process::exit(1);
+}
+
+fn run(cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<(), String> {
+    let mut c = Command::new(cmd);
+    c.args(args);
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
+    let status = c
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .map_err(|e| format!("failed to spawn {}: {}", cmd, e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("command failed: {} {}", cmd, args.join(" ")))
+    }
+}
+
+fn run_capture(cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
+    let mut c = Command::new(cmd);
+    c.args(args);
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
+    let out = c
+        .output()
+        .map_err(|e| format!("failed to spawn {}: {}", cmd, e))?;
+    if !out.status.success() {
+        return Err(format!("command failed: {} {}", cmd, args.join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn which(name: &str) -> bool {
+    env::var_os("PATH")
+        .map(|paths| env::split_paths(&paths).any(|p| p.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+fn require_command(name: &str) {
+    if !which(name) {
+        die(&format!("Required command not found: {}", name));
+    }
+}
+
+fn mkdir_p(p: &Path) {
+    if let Err(e) = fs::create_dir_all(p) {
+        die(&format!("mkdir {}: {}", p.display(), e));
+    }
+}
+
+fn rm_rf(p: &Path) {
+    if !p.exists() {
+        return;
+    }
+    if p.is_dir() {
+        if let Err(e) = fs::remove_dir_all(p) {
+            die(&format!("rm -rf {}: {}", p.display(), e));
+        }
+    } else if let Err(e) = fs::remove_file(p) {
+        die(&format!("rm {}: {}", p.display(), e));
+    }
+}
+
+fn copy_file(src: &Path, dst: &Path) {
+    if let Some(parent) = dst.parent() {
+        mkdir_p(parent);
+    }
+    if let Err(e) = fs::copy(src, dst) {
+        die(&format!(
+            "copy {} -> {}: {}",
+            src.display(),
+            dst.display(),
+            e
+        ));
+    }
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        mkdir_p(parent);
+    }
+    if let Err(e) = fs::write(path, content) {
+        die(&format!("write {}: {}", path.display(), e));
+    }
+}
+
+fn chmod_x(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = match fs::metadata(path) {
+        Ok(m) => m.permissions(),
+        Err(e) => die(&format!("stat {}: {}", path.display(), e)),
+    };
+    let mode = perms.mode() | 0o111;
+    perms.set_mode(mode);
+    if let Err(e) = fs::set_permissions(path, perms) {
+        die(&format!("chmod {}: {}", path.display(), e));
+    }
+}
+
+fn symlink_force(target: &str, link: &Path) {
+    if link.exists() || link.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(link);
+    }
+    if let Some(parent) = link.parent() {
+        mkdir_p(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        if let Err(e) = symlink(target, link) {
+            die(&format!("symlink {} -> {}: {}", link.display(), target, e));
+        }
+    }
+}
+
+fn jobs() -> String {
+    env::var("JOBS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            run_capture("nproc", &[], None)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "1".to_string())
+        })
+}
+
+fn file_has(path: &Path, needle: &str) -> bool {
+    fs::read_to_string(path)
+        .map(|s| s.contains(needle))
+        .unwrap_or(false)
+}
+
+fn download_with_fallback(output: &Path, urls: &[&str]) {
+    if let Some(parent) = output.parent() {
+        mkdir_p(parent);
+    }
+    for url in urls {
+        println!("[download] Trying {}", url);
+        let _ = fs::remove_file(output);
+        let status = Command::new("curl")
+            .args([
+                "-fL",
+                "--retry",
+                "5",
+                "--retry-all-errors",
+                "--retry-delay",
+                "2",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "0",
+                "--http1.1",
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "-o",
+            ])
+            .arg(output)
+            .arg(url)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                if output.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                    ok(&format!(
+                        "Downloaded {}",
+                        output.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    return;
+                }
+            }
+            _ => {}
+        }
+        warn(&format!("Download failed: {}", url));
+    }
+    die(&format!(
+        "Failed to download: {}",
+        output.file_name().unwrap_or_default().to_string_lossy()
+    ));
+}
+
+struct Paths {
+    root: PathBuf,
+    kernel: PathBuf,
+    busybox: PathBuf,
+    rootfs: PathBuf,
+    initramfs_src: PathBuf,
+    initramfs_build: PathBuf,
+    build: PathBuf,
+    disk_dir: PathBuf,
+    kernel_tarball: PathBuf,
+    busybox_tarball: PathBuf,
+    disk_img: PathBuf,
+}
+
+impl Paths {
+    fn new() -> Self {
+        let root = env::var("RWEEZY_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| env::current_dir().expect("cwd"));
+        let src = root.join("src");
+        Self {
+            kernel: src.join("linux"),
+            busybox: src.join("busybox"),
+            rootfs: root.join("rootfs"),
+            initramfs_src: root.join("initramfs"),
+            initramfs_build: root.join("initramfs-build"),
+            build: root.join("build"),
+            disk_dir: root.join("disk"),
+            kernel_tarball: src.join("linux-7.2.tar.xz"),
+            busybox_tarball: src.join("busybox-1.38.0.tar.bz2"),
+            disk_img: root.join("disk/rweezy.img"),
+            root,
+        }
+    }
+}
+
+fn check_dependencies() {
+    log("Checking host dependencies...");
+    let tools = [
+        "curl",
+        "tar",
+        "patch",
+        "make",
+        "gcc",
+        "ld",
+        "bison",
+        "flex",
+        "cpio",
+        "gzip",
+        "mkfs.ext4",
+        "truncate",
+        "sed",
+        "grep",
+        "find",
+        "cargo",
+        "rustc",
+        "bindgen",
+        "clang",
+    ];
+    for t in tools {
+        require_command(t);
+    }
+    if !which("llvm-config")
+        && !which("llvm-config-18")
+        && !which("llvm-config-19")
+        && !which("llvm-config-20")
+    {
+        warn("llvm-config not found; kernel Rust build may fail if bindgen cannot locate libclang.");
+    }
+    ok("Host dependencies available");
+}
+
+fn bootstrap_linux(p: &Paths) {
+    mkdir_p(&p.root.join("src"));
+    if p.kernel.join("Makefile").is_file() {
+        log("Existing Linux kernel source detected.");
+    } else {
+        log("Linux kernel source not found.");
+        log("Downloading Linux 7.2 source...");
+        download_with_fallback(
+            &p.kernel_tarball,
+            &[
+                "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.2.tar.xz",
+                "https://mirrors.edge.kernel.org/pub/linux/kernel/v7.x/linux-7.2.tar.xz",
+            ],
+        );
+        rm_rf(&p.kernel);
+        run(
+            "tar",
+            &[
+                "-xf",
+                p.kernel_tarball.to_str().unwrap(),
+                "-C",
+                p.root.join("src").to_str().unwrap(),
+            ],
+            None,
+        )
+        .unwrap_or_else(|e| die(&e));
+        // detect extracted dir
+        let listing = run_capture("tar", &["-tf", p.kernel_tarball.to_str().unwrap()], None)
+            .unwrap_or_else(|e| die(&e));
+        let first = listing.lines().next().unwrap_or("");
+        let top = first.split('/').next().unwrap_or("");
+        if top.is_empty() {
+            die("Kernel archive extraction failed.");
+        }
+        let extracted = p.root.join("src").join(top);
+        if !extracted.is_dir() {
+            die("Kernel archive extraction failed.");
+        }
+        fs::rename(&extracted, &p.kernel)
+            .unwrap_or_else(|e| die(&format!("move kernel source: {}", e)));
+        ok("Linux source extracted");
+    }
+
+    if !p.kernel.join("Makefile").is_file() {
+        die(&format!(
+            "Invalid kernel source tree: {}",
+            p.kernel.display()
+        ));
+    }
+
+    let patch = p.root.join("kernel/rweezy.patch");
+    if patch.is_file() {
+        log("Checking Rweezy kernel patch...");
+        let has_kconfig = file_has(&p.kernel.join("fs/proc/Kconfig"), "config RWEEZY");
+        let has_make = file_has(&p.kernel.join("fs/proc/Makefile"), "rweezy.o");
+        let has_rs = p.kernel.join("fs/proc/rweezy.rs").is_file();
+        let has_c = p.kernel.join("fs/proc/rweezy.c").is_file();
+        let has_rust_dep = file_has(&p.kernel.join("fs/proc/Kconfig"), "depends on RUST");
+        if has_kconfig && has_make && has_rs && has_rust_dep {
+            if has_c {
+                log("Removing stale C rweezy implementation...");
+                let _ = fs::remove_file(p.kernel.join("fs/proc/rweezy.c"));
+            }
+            ok("Rweezy kernel patch already applied");
+        } else {
+            // Remove stale C implementation before re-applying Rust patch.
+            if has_c {
+                log("Removing old C rweezy implementation before Rust migration...");
+                let _ = fs::remove_file(p.kernel.join("fs/proc/rweezy.c"));
+            }
+            log("Applying Rweezy kernel patch...");
+            let status = Command::new("patch")
+                .args(["-p1"])
+                .stdin(
+                    fs::File::open(&patch).unwrap_or_else(|e| die(&format!("open patch: {}", e))),
+                )
+                .current_dir(&p.kernel)
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .status()
+                .unwrap_or_else(|e| die(&format!("patch: {}", e)));
+            if !status.success() {
+                die("Rweezy kernel patch failed.");
+            }
+            ok("Rweezy kernel patch applied");
+        }
+    } else {
+        warn("No kernel/rweezy.patch found.");
+    }
+
+    // Safety checks
+    let rweezy_rs_src = p.root.join("kernel/rweezy.rs");
+    let rweezy_rs_dst = p.kernel.join("fs/proc/rweezy.rs");
+    if !rweezy_rs_dst.is_file() && rweezy_rs_src.is_file() {
+        log("Installing rweezy.rs...");
+        copy_file(&rweezy_rs_src, &rweezy_rs_dst);
+    }
+    // Ensure stale C file does not conflict
+    let stale_c = p.kernel.join("fs/proc/rweezy.c");
+    if stale_c.is_file() && rweezy_rs_dst.is_file() {
+        let _ = fs::remove_file(&stale_c);
+    }
+    if !rweezy_rs_dst.is_file() {
+        die("Rweezy Rust proc implementation not found (expected fs/proc/rweezy.rs).");
+    }
+    let makefile = p.kernel.join("fs/proc/Makefile");
+    if !file_has(&makefile, "rweezy.o") {
+        log("Adding Rweezy object to proc Makefile...");
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&makefile)
+            .unwrap_or_else(|e| die(&format!("open Makefile: {}", e)));
+        writeln!(f, "proc-$(CONFIG_RWEEZY) += rweezy.o").unwrap();
+    }
+
+    // version suffix
+    write_file(&p.kernel.join("localversion-rweezy"), "-rweezy\n");
+
+    // config
+    let cfg = p.root.join("kernel/rweezy.config");
+    if cfg.is_file() {
+        log("Installing Rweezy kernel configuration...");
+        copy_file(&cfg, &p.kernel.join(".config"));
+    } else if !p.kernel.join(".config").is_file() {
+        log("No kernel configuration found.");
+        log("Generating default x86_64 configuration...");
+        run("make", &["x86_64_defconfig"], Some(&p.kernel)).unwrap_or_else(|e| die(&e));
+    }
+    log("Updating kernel configuration...");
+    run("make", &["olddefconfig"], Some(&p.kernel)).unwrap_or_else(|e| die(&e));
+    ok("Kernel configuration ready");
+}
+
+fn bootstrap_busybox(p: &Paths) {
+    if p.busybox.join("Makefile").is_file() {
+        log("Existing BusyBox source detected.");
+        return;
+    }
+    mkdir_p(&p.root.join("src"));
+    log("BusyBox source not found.");
+    log("Downloading BusyBox 1.38.0...");
+    download_with_fallback(
+        &p.busybox_tarball,
+        &[
+            "https://busybox.net/downloads/busybox-1.38.0.tar.bz2",
+            "https://www.busybox.net/downloads/busybox-1.38.0.tar.bz2",
+        ],
+    );
+    rm_rf(&p.busybox);
+    run(
+        "tar",
+        &[
+            "-xf",
+            p.busybox_tarball.to_str().unwrap(),
+            "-C",
+            p.root.join("src").to_str().unwrap(),
+        ],
+        None,
+    )
+    .unwrap_or_else(|e| die(&e));
+    let listing = run_capture("tar", &["-tjf", p.busybox_tarball.to_str().unwrap()], None)
+        .unwrap_or_else(|e| die(&e));
+    let first = listing.lines().next().unwrap_or("");
+    let top = first.split('/').next().unwrap_or("");
+    let extracted = p.root.join("src").join(top);
+    if !extracted.is_dir() {
+        die("BusyBox archive extraction failed.");
+    }
+    fs::rename(&extracted, &p.busybox)
+        .unwrap_or_else(|e| die(&format!("move busybox source: {}", e)));
+
+    run("make", &["defconfig"], Some(&p.busybox)).unwrap_or_else(|e| die(&e));
+    // Enable static
+    let config = p.busybox.join(".config");
+    if p.busybox.join("scripts/config").is_file() {
+        let _ = run("scripts/config", &["--enable", "STATIC"], Some(&p.busybox));
+    } else if config.is_file() {
+        let s = fs::read_to_string(&config).unwrap_or_default();
+        let s = s.replace("# CONFIG_STATIC is not set", "CONFIG_STATIC=y");
+        fs::write(&config, s).unwrap();
+    }
+    // disable TC
+    if config.is_file() {
+        let s = fs::read_to_string(&config).unwrap_or_default();
+        let s = s.replace("CONFIG_TC=y", "# CONFIG_TC is not set");
+        fs::write(&config, s).unwrap();
+    }
+    // oldconfig (accept defaults)
+    let status = Command::new("sh")
+        .args(["-c", "yes '' | make oldconfig"])
+        .current_dir(&p.busybox)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status();
+    match status {
+        Ok(s) if s.success() => {}
+        _ => {
+            warn("busybox oldconfig had issues; continuing");
+        }
+    }
+
+    ok("BusyBox configuration ready");
+}
+
+fn rweezy_init_bin(p: &Paths) -> PathBuf {
+    // Prefer a statically-linked target build when present.
+    let target = p
+        .root
+        .join("target/x86_64-unknown-linux-gnu/release/rweezy-init");
+    if target.is_file() {
+        return target;
+    }
+    p.root.join("target/release/rweezy-init")
+}
+
+fn build_rweezy_init(p: &Paths) {
+    log("Building rweezy-init (Rust, static)...");
+    // Build a static-pie binary so it can run as PID 1 in a minimal rootfs without glibc.
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "build",
+        "--release",
+        "-p",
+        "rweezy-init",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+    ]);
+    cmd.current_dir(&p.root);
+    cmd.env("RUSTFLAGS", "-C target-feature=+crt-static");
+    let status = cmd
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .unwrap_or_else(|e| die(&format!("failed to spawn cargo: {}", e)));
+    if !status.success() {
+        warn("Static target build failed; falling back to host release build");
+        run(
+            "cargo",
+            &["build", "--release", "-p", "rweezy-init"],
+            Some(&p.root),
+        )
+        .unwrap_or_else(|e| die(&e));
+    }
+    let bin = rweezy_init_bin(p);
+    if !bin.is_file() {
+        die("rweezy-init binary not found after build");
+    }
+    ok(&format!("rweezy-init built: {}", bin.display()));
+}
+
+fn build_kernel(p: &Paths) {
+    println!();
+    println!("[1/6] Building Linux kernel...");
+    if !p.kernel.join("Makefile").is_file() {
+        die("Kernel source missing.");
+    }
+    let j = jobs();
+    log(&format!("Kernel source: {}", p.kernel.display()));
+    log(&format!("Build jobs: {}", j));
+    run("make", &["-j", &j, "bzImage"], Some(&p.kernel)).unwrap_or_else(|e| die(&e));
+    let bz = p.kernel.join("arch/x86/boot/bzImage");
+    if !bz.is_file() {
+        die("Kernel build completed but bzImage was not produced.");
+    }
+    mkdir_p(&p.build);
+    copy_file(&bz, &p.build.join("vmlinuz"));
+    ok("Kernel built successfully");
+}
+
+fn build_busybox(p: &Paths) {
+    println!();
+    println!("[2/6] Building BusyBox...");
+    let j = jobs();
+    run("make", &["-j", &j], Some(&p.busybox)).unwrap_or_else(|e| die(&e));
+    ok("BusyBox built successfully");
+}
+
+fn prepare_rootfs(p: &Paths) {
+    println!();
+    println!("[3/6] Preparing root filesystem...");
+    mkdir_p(&p.rootfs);
+    let prefix = format!("CONFIG_PREFIX={}", p.rootfs.display());
+    run("make", &[&prefix, "install"], Some(&p.busybox)).unwrap_or_else(|e| die(&e));
+
+    // Install our Rust init as /init (and keep busybox init available)
+    let rweezy_init = rweezy_init_bin(p);
+    if rweezy_init.is_file() {
+        copy_file(&rweezy_init, &p.rootfs.join("init"));
+        chmod_x(&p.rootfs.join("init"));
+        // mark real root
+        write_file(&p.rootfs.join("etc/rweezy.realroot"), "rweezy\n");
+    } else {
+        warn("rweezy-init binary missing; leaving existing rootfs/init");
+    }
+
+    // Ensure udhcpc script exists
+    let udhcpc_dir = p.rootfs.join("usr/share/udhcpc");
+    mkdir_p(&udhcpc_dir);
+    let script = udhcpc_dir.join("default.script");
+    if !script.exists() {
+        // provide a minimal udhcpc script
+        let content = r#"#!/bin/sh
+# udhcpc script edited by Tim Riker <Tim@Rikers.org>
+# minimal for Rweezy OS
+RESOLV_CONF="/etc/resolv.conf"
+[ -e $RESOLV_CONF ] || touch $RESOLV_CONF
+[ -n "$broadcast" ] && BROADCAST="broadcast $broadcast"
+[ -n "$subnet" ] && NETMASK="netmask $subnet"
+case "$1" in
+  deconfig)
+    /sbin/ip addr flush dev $interface
+    ;;
+  renew|bound)
+    /sbin/ip addr flush dev $interface
+    /sbin/ip addr add $ip/$mask dev $interface $BROADCAST
+    if [ -n "$router" ]; then
+      while /sbin/ip route del default dev $interface 2>/dev/null; do :; done
+      for i in $router; do
+        /sbin/ip route add default via $i dev $interface
+      done
+    fi
+    echo -n > $RESOLV_CONF
+    [ -n "$domain" ] && echo "search $domain" >> $RESOLV_CONF
+    for i in $dns; do
+      echo "nameserver $i" >> $RESOLV_CONF
+    done
+    ;;
+esac
+exit 0
+"#;
+        write_file(&script, content);
+        chmod_x(&script);
+    }
+
+    ok("Root filesystem prepared");
+}
+
+fn prepare_initramfs(p: &Paths) {
+    println!();
+    println!("[4/6] Preparing initramfs...");
+    if !p.initramfs_src.join("init").is_file() {
+        warn("Missing initramfs/init (legacy); will use Rust init binary");
+    }
+    rm_rf(&p.initramfs_build);
+    for d in ["bin", "dev", "proc", "sys", "run", "tmp", "newroot"] {
+        mkdir_p(&p.initramfs_build.join(d));
+    }
+    // Busybox for rescue/tools inside initramfs
+    let bb_src = p.rootfs.join("bin/busybox");
+    if !bb_src.is_file() {
+        die("rootfs/bin/busybox missing; build busybox first");
+    }
+    copy_file(&bb_src, &p.initramfs_build.join("bin/busybox"));
+    for applet in [
+        "sh",
+        "mount",
+        "switch_root",
+        "cttyhack",
+        "setsid",
+        "sleep",
+        "mkdir",
+        "ip",
+        "udhcpc",
+    ] {
+        symlink_force("busybox", &p.initramfs_build.join("bin").join(applet));
+    }
+    // Install Rust init as /init
+    let rweezy_init = rweezy_init_bin(p);
+    if rweezy_init.is_file() {
+        copy_file(&rweezy_init, &p.initramfs_build.join("init"));
+    } else {
+        // fallback to shell script
+        copy_file(
+            &p.initramfs_src.join("init"),
+            &p.initramfs_build.join("init"),
+        );
+    }
+    chmod_x(&p.initramfs_build.join("init"));
+    ok("Initramfs prepared");
+}
+
+fn create_initramfs(p: &Paths) {
+    println!();
+    println!("[5/6] Creating initramfs...");
+    mkdir_p(&p.build);
+    let out = p.build.join("initramfs.cpio.gz");
+    // find . -print0 | cpio --null -ov --format=newc | gzip -9 > out
+    let cmd = format!(
+        "set -euo pipefail; cd '{}' && find . -print0 | cpio --null -ov --format=newc | gzip -9 > '{}'",
+        p.initramfs_build.display(),
+        out.display()
+    );
+    run("bash", &["-c", &cmd], None).unwrap_or_else(|e| die(&e));
+    if !out.is_file() || out.metadata().map(|m| m.len() == 0).unwrap_or(true) {
+        die("Initramfs creation failed.");
+    }
+    ok("Initramfs created");
+}
+
+fn create_disk_image(p: &Paths) {
+    println!();
+    println!("[6/6] Creating disk image...");
+    mkdir_p(&p.disk_dir);
+    let _ = fs::remove_file(&p.disk_img);
+    run(
+        "truncate",
+        &["-s", "512M", p.disk_img.to_str().unwrap()],
+        None,
+    )
+    .unwrap_or_else(|e| die(&e));
+    run(
+        "mkfs.ext4",
+        &[
+            "-L",
+            "RWEEZY",
+            "-F",
+            "-d",
+            p.rootfs.to_str().unwrap(),
+            p.disk_img.to_str().unwrap(),
+        ],
+        None,
+    )
+    .unwrap_or_else(|e| die(&e));
+    if !p.disk_img.is_file() || p.disk_img.metadata().map(|m| m.len() == 0).unwrap_or(true) {
+        die("Disk image creation failed.");
+    }
+    ok("Disk image created");
+}
+
+fn human_size(p: &Path) -> String {
+    fs::metadata(p)
+        .map(|m| {
+            let b = m.len() as f64;
+            if b >= 1024.0 * 1024.0 {
+                format!("{:.1}M", b / 1024.0 / 1024.0)
+            } else if b >= 1024.0 {
+                format!("{:.1}K", b / 1024.0)
+            } else {
+                format!("{}B", b as u64)
+            }
+        })
+        .unwrap_or_else(|_| "?".into())
+}
+
+fn build_summary(p: &Paths) {
+    println!();
+    println!("================================");
+    println!("       Build complete!");
+    println!("================================");
+    println!();
+    println!("Kernel:");
+    println!(
+        "  {} {}",
+        p.build.join("vmlinuz").display(),
+        human_size(&p.build.join("vmlinuz"))
+    );
+    println!();
+    println!("Initramfs:");
+    println!(
+        "  {} {}",
+        p.build.join("initramfs.cpio.gz").display(),
+        human_size(&p.build.join("initramfs.cpio.gz"))
+    );
+    println!();
+    println!("Disk Image:");
+    println!("  {} {}", p.disk_img.display(), human_size(&p.disk_img));
+    println!();
+    println!("Rweezy OS build finished successfully!");
+}
+
+fn cmd_build() {
+    let p = Paths::new();
+    println!("================================");
+    println!("       Rweezy Build System");
+    println!("       (Rust orchestrator)");
+    println!("================================");
+    check_dependencies();
+    mkdir_p(&p.build);
+    bootstrap_linux(&p);
+    bootstrap_busybox(&p);
+    build_rweezy_init(&p);
+    build_kernel(&p);
+    build_busybox(&p);
+    prepare_rootfs(&p);
+    prepare_initramfs(&p);
+    create_initramfs(&p);
+    create_disk_image(&p);
+    build_summary(&p);
+}
+
+fn cmd_init_build() {
+    let p = Paths::new();
+    check_dependencies_minimal();
+    build_rweezy_init(&p);
+    ok("rweezy-init build complete");
+}
+
+fn check_dependencies_minimal() {
+    for t in ["cargo", "rustc"] {
+        require_command(t);
+    }
+}
+
+fn usage() {
+    println!("rweezy-build - Rweezy OS build orchestrator (Rust)");
+    println!();
+    println!("Usage:");
+    println!("  rweezy-build build        Build everything (kernel, busybox, init, images)");
+    println!("  rweezy-build init         Build only the Rust rweezy-init binary");
+    println!("  rweezy-build help         Show this help");
+    println!();
+    println!("Env:");
+    println!("  RWEEZY_ROOT   Project root (default: current directory)");
+    println!("  JOBS          Parallel build jobs (default: nproc)");
+}
+
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        Some("build") => {
+            cmd_build();
+            ExitCode::SUCCESS
+        }
+        Some("init") => {
+            cmd_init_build();
+            ExitCode::SUCCESS
+        }
+        Some("help") | Some("-h") | Some("--help") | None => {
+            usage();
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("unknown command: {}", other);
+            usage();
+            ExitCode::from(2)
+        }
+    }
+}

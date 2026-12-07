@@ -1,0 +1,28 @@
+#!/bin/sh
+# udhcpc script edited by Tim Riker <Tim@Rikers.org>
+# minimal for Rweezy OS
+RESOLV_CONF="/etc/resolv.conf"
+[ -e $RESOLV_CONF ] || touch $RESOLV_CONF
+[ -n "$broadcast" ] && BROADCAST="broadcast $broadcast"
+[ -n "$subnet" ] && NETMASK="netmask $subnet"
+case "$1" in
+  deconfig)
+    /sbin/ip addr flush dev $interface
+    ;;
+  renew|bound)
+    /sbin/ip addr flush dev $interface
+    /sbin/ip addr add $ip/$mask dev $interface $BROADCAST
+    if [ -n "$router" ]; then
+      while /sbin/ip route del default dev $interface 2>/dev/null; do :; done
+      for i in $router; do
+        /sbin/ip route add default via $i dev $interface
+      done
+    fi
+    echo -n > $RESOLV_CONF
+    [ -n "$domain" ] && echo "search $domain" >> $RESOLV_CONF
+    for i in $dns; do
+      echo "nameserver $i" >> $RESOLV_CONF
+    done
+    ;;
+esac
+exit 0

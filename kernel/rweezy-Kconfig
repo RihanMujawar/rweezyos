@@ -1,6 +1,8 @@
 config RWEEZY
 	bool "Rweezy OS identity interface"
 	default y
+	depends on PROC_FS
+	depends on RUST
 	help
 	  Creates the read-only /proc/rweezy entry which exposes the
 	  Rweezy OS identity, kernel version, ABI version and build

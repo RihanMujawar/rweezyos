@@ -1,0 +1,21 @@
+name: Rust CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - name: Build (host)
+        run: cargo build --workspace --verbose
+      - name: Build rweezy-init (static target)
+        run: |
+          rustup target add x86_64-unknown-linux-gnu
+          RUSTFLAGS='-C target-feature=+crt-static' cargo build -p rweezy-init --release --target x86_64-unknown-linux-gnu --verbose

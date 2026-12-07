@@ -1,22 +1,20 @@
-Rweezy OS -- kernel identity customization patch.
+Rweezy OS -- kernel identity customization patch (Rust).
 
 This patch applies the Rweezy customizations on top of a pristine Linux
 7.2 source tree. It:
 
-  * adds the read-only /proc/rweezy proc entry (kernel/rweezy.c),
-  * registers the rweezy object in fs/proc/Makefile, and
-  * introduces the CONFIG_RWEEZY Kconfig option in fs/proc/Kconfig.
+  * adds the read-only /proc/rweezy proc entry (fs/proc/rweezy.rs),
+  * registers the rweezy object in fs/proc/Makefile,
+  * introduces the CONFIG_RWEEZY Kconfig option in fs/proc/Kconfig,
+  * exposes procfs/utsname headers to Rust bindgen.
 
 Apply from the top of the unpacked kernel tree with:
 
     patch -p1 < kernel/rweezy.patch
 
-The local version suffix (-rweezy) lives in src/linux/localversion-rweezy
-and is applied automatically by the kernel build.
-
 --- a/fs/proc/Kconfig
 +++ b/fs/proc/Kconfig
-@@ -127,3 +127,12 @@ config PROC_CPU_RESCTRL
+@@ -127,3 +127,13 @@ config PROC_CPU_RESCTRL
  config PROC_CPU_RESCTRL
  	def_bool n
  	depends on PROC_FS
@@ -25,6 +23,7 @@ and is applied automatically by the kernel build.
 +	bool "Rweezy OS identity interface"
 +	default y
 +	depends on PROC_FS
++	depends on RUST
 +	help
 +	  Creates the read-only /proc/rweezy entry which exposes the
 +	  Rweezy OS identity, kernel version, ABI version and build string.
@@ -36,58 +35,126 @@ and is applied automatically by the kernel build.
  proc-$(CONFIG_PROC_PAGE_MONITOR)	+= page.o
  proc-$(CONFIG_BOOT_CONFIG)	+= bootconfig.o
 +proc-$(CONFIG_RWEEZY)	+= rweezy.o
---- /dev/null
-+++ b/fs/proc/rweezy.c
-@@ -0,0 +1,51 @@
-+// SPDX-License-Identifier: GPL-2.0
-+/*
-+ * Rweezy OS -- kernel identity interface.
-+ *
-+ * Exposes a read-only /proc/rweezy entry carrying the operating system
-+ * identity, the running kernel version, the Rweezy ABI version and the
-+ * kernel build string.
-+ */
-+
-+#include <linux/init.h>
-+#include <linux/kernel.h>
-+#include <linux/module.h>
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -73,6 +73,8 @@
+ #include <linux/pid_namespace.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ #include <linux/poll.h>
+ #include <linux/property.h>
+ #include <linux/pwm.h>
+ #include <linux/random.h>
+ #include <linux/refcount.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/sched.h>
+ #include <linux/security.h>
+ #include <linux/slab.h>
+ #include <linux/sys_soc.h>
 +#include <linux/proc_fs.h>
-+#include <linux/seq_file.h>
+ #include <linux/task_work.h>
+ #include <linux/tracepoint.h>
+ #include <linux/usb.h>
 +#include <linux/utsname.h>
-+#include <linux/version.h>
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
+ #include <linux/xarray.h>
+--- /dev/null
++++ b/fs/proc/rweezy.rs
++// SPDX-License-Identifier: GPL-2.0
 +
-+#define RWEEZY_ABI_VERSION 1
++//! Rweezy OS -- kernel identity interface.
++//!
++//! Exposes a read-only /proc/rweezy entry carrying the operating system
++//! identity, the running kernel version, the Rweezy ABI version and the
++//! kernel build string.
 +
-+static int rweezy_show(struct seq_file *m, void *v)
-+{
-+	seq_printf(m, "Rweezy OS\n");
-+	seq_printf(m, "Kernel: %s\n", init_utsname()->release);
-+	seq_printf(m, "Rweezy ABI: %d\n", RWEEZY_ABI_VERSION);
-+	seq_printf(m, "Build: %s %s\n", init_utsname()->version,
-+	 	   init_utsname()->machine);
-+	return 0;
++use core::ffi::{c_char, c_int, c_void, CStr};
++use kernel::prelude::*;
++use kernel::seq_file::{seq_print, SeqFile};
++use kernel::{bindings, c_str};
++
++module! {
++    type: RweezyProc,
++    name: "rweezy",
++    authors: ["Rehan Mujawar"],
++    description: "Rweezy OS kernel identity interface",
++    license: "GPL",
 +}
 +
-+static int rweezy_open(struct inode *inode, struct file *file)
-+{
-+	return single_open(file, rweezy_show, NULL);
++struct RweezyProc;
++
++const RWEEZY_ABI_VERSION: i32 = 1;
++
++unsafe extern "C" fn rweezy_show(
++    m: *mut bindings::seq_file,
++    _v: *mut c_void,
++) -> c_int {
++    // SAFETY: `m` is a valid seq_file pointer provided by procfs for this callback.
++    let seq = unsafe { SeqFile::from_raw(m) };
++    seq_print!(seq, "Rweezy OS\n");
++
++    // SAFETY: init_uts_ns is the global initial UTS namespace.
++    let uts = unsafe { &(*core::ptr::addr_of!(bindings::init_uts_ns)).name };
++
++    // SAFETY: utsname fields are NUL-terminated fixed-size C char arrays.
++    let release = unsafe { CStr::from_ptr(uts.release.as_ptr() as *const c_char) }
++        .to_str()
++        .unwrap_or("unknown");
++    let version = unsafe { CStr::from_ptr(uts.version.as_ptr() as *const c_char) }
++        .to_str()
++        .unwrap_or("unknown");
++    let machine = unsafe { CStr::from_ptr(uts.machine.as_ptr() as *const c_char) }
++        .to_str()
++        .unwrap_or("unknown");
++
++    seq_print!(seq, "Kernel: {}\n", release);
++    seq_print!(seq, "Rweezy ABI: {}\n", RWEEZY_ABI_VERSION);
++    seq_print!(seq, "Build: {} {}\n", version, machine);
++    0
 +}
 +
-+static const struct proc_ops rweezy_proc_ops = {
-+	.proc_open	= rweezy_open,
-+	.proc_read	= seq_read,
-+	.proc_lseek	= seq_lseek,
-+	.proc_release	= single_release,
-+};
-+
-+static int __init rweezy_init(void)
-+{
-+	proc_create("rweezy", 0444, NULL, &rweezy_proc_ops);
-+	return 0;
++unsafe extern "C" fn rweezy_open(
++    _inode: *mut bindings::inode,
++    file: *mut bindings::file,
++) -> c_int {
++    // SAFETY: `file` is a valid file pointer provided by VFS/procfs.
++    unsafe { bindings::single_open(file, Some(rweezy_show), core::ptr::null_mut()) }
 +}
 +
-+fs_initcall(rweezy_init);
++static mut RWEEZY_PROC_OPS: bindings::proc_ops = unsafe { core::mem::zeroed() };
 +
-+MODULE_LICENSE("GPL");
-+MODULE_DESCRIPTION("Rweezy OS kernel identity interface");
-+MODULE_AUTHOR("Rehan Mujawar");
++fn init_proc_ops() {
++    // SAFETY: Called once during module init before registration; writes static ops.
++    unsafe {
++        RWEEZY_PROC_OPS.proc_open = Some(rweezy_open);
++        RWEEZY_PROC_OPS.proc_read = Some(bindings::seq_read);
++        RWEEZY_PROC_OPS.proc_lseek = Some(bindings::seq_lseek);
++        RWEEZY_PROC_OPS.proc_release = Some(bindings::single_release);
++    }
++}
++
++impl kernel::Module for RweezyProc {
++    fn init(_module: &'static ThisModule) -> Result<Self> {
++        init_proc_ops();
++
++        // SAFETY: name is static NUL-terminated; ops points to initialized static storage;
++        // parent/data are NULL for a root proc entry.
++        let pde = unsafe {
++            bindings::proc_create(
++                c_str!("rweezy").as_char_ptr(),
++                0o444u16 as _,
++                core::ptr::null_mut(),
++                core::ptr::addr_of!(RWEEZY_PROC_OPS),
++            )
++        };
++
++        if pde.is_null() {
++            pr_err!("rweezy: failed to create /proc/rweezy\n");
++            return Err(ENOMEM);
++        }
++
++        pr_info!("Rweezy /proc/rweezy registered (Rust)\n");
++        Ok(RweezyProc)
++    }
++}
